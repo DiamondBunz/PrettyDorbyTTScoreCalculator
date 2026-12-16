@@ -1439,7 +1439,7 @@
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
         <div>
           <h3 id="swap-modal-title" style="margin:0;font-size:16px;font-weight:900;">Select Uma for Slot</h3>
-          <div style="font-size:12px;color:var(--text-muted);">Ranked by net track score impact (includes Running Style overlap delta)</div>
+          <div style="font-size:12px;color:var(--text-muted);">Ranked by net track score impact (includes Running Style overlap &amp; aptitude delta)</div>
         </div>
         <button type="button" class="step-btn" onclick="closeSwapModal()" aria-label="Close">✕</button>
       </div>
@@ -1652,11 +1652,15 @@
         </div>
 
         <div class="grid-3 field-group">
-          <label class="toggle-btn" style="cursor:pointer;">
-            <span>Concentration</span>
-            <input id="f-conc" type="checkbox" checked />
-          </label>
-          <label class="toggle-btn" style="cursor:pointer;">
+          <div>
+            <label class="field-label" for="f-start-skill">Start Skill</label>
+            <select id="f-start-skill" class="select-input">
+              <option value="conc" selected>Concentration (Gold)</option>
+              <option value="focus">Focus (White)</option>
+              <option value="none">None (35% Base)</option>
+            </select>
+          </div>
+          <label class="toggle-btn" style="cursor:pointer;margin-top:15px;">
             <span>Rushed</span>
             <input id="f-rushed" type="checkbox" />
           </label>
@@ -1769,7 +1773,7 @@
     };
 
     const STORAGE_KEY = 'umamusume_tt_global_v5_blank';
-    const SCHEMA_VERSION = 9;
+    const SCHEMA_VERSION = 10;
 
     function createEmptyPinnedMap() {
       return {
@@ -1824,6 +1828,28 @@
       1: -0.30
     };
 
+    // Standalone White skills at 200330+ whose skill_id ends in 1 or 3 (500 base pts, NOT 1,200 Gold)
+    const WHITE_ENDING_IN_1_IDS = new Set([
+      200961, // Groundwork
+      201051, // Tail Held High
+      201061, // Slipstream
+      201071, // Ramp Up
+      201081, // It's On!
+      201091, // Igniter
+      201241, // Trackblazer
+      201251, // Highlander
+      201281, // Top Pick
+      201351, // Unyielding Spirit
+      201441  // Valiant
+    ]);
+
+    function normalizeStartSkill(uma) {
+      if (uma.startSkill === 'conc' || uma.startSkill === 'focus' || uma.startSkill === 'none') {
+        return uma.startSkill;
+      }
+      return uma.conc ? 'conc' : 'none';
+    }
+
     function aptNumToGrade(val) {
       const n = clamp(Math.round(safeNum(val, 7)), 1, 8);
       return APT_GRADE_LABELS[n] || 'A';
@@ -1868,7 +1894,7 @@
       return { stats, aptitudes };
     }
 
-    function computeUmaEffectiveTeamRating(uma, track = null) {
+    function computeUmaEffectiveTeamRating(uma, track = null, styleOverride = null) {
       const rawRating = Math.max(0, safeNum(uma?.rating, 0));
       if (!uma || rawRating <= 0) {
         return { rawRating: 0, effectiveRating: 0, aptDelta: 0, totalMod: 0, surfGrade: 7, distGrade: 7, styleGrade: 7 };
@@ -1877,7 +1903,8 @@
       const resolvedTrack = track || (Array.isArray(uma.eligible) && uma.eligible[0]) || 'Medium';
       const surfKey = resolvedTrack === 'Dirt' ? 'dirt' : 'turf';
       const distKey = resolvedTrack === 'Dirt' ? 'Mile' : resolvedTrack;
-      const styleKey = STYLES.includes(uma.style) ? uma.style : 'Pace Chaser';
+      const candidateStyle = styleOverride || uma.style;
+      const styleKey = STYLES.includes(candidateStyle) ? candidateStyle : 'Pace Chaser';
 
       const surfGrade = aptitudes[surfKey] ?? 7;
       const distGrade = aptitudes[distKey] ?? 7;
@@ -1901,11 +1928,12 @@
       };
     }
 
-    function getOffAptitudeWarning(uma, track) {
+    function getOffAptitudeWarning(uma, track, styleOverride = null) {
       if (!uma || !track) return null;
       const { aptitudes } = normalizeUmaAptitudesAndStats(uma);
-      const styleNum = aptitudes[uma.style] ?? 7;
-      const styleWarn = styleNum < 7 ? ` • ${STYLE_LABELS[uma.style] || uma.style} ${aptNumToGrade(styleNum)}` : '';
+      const activeStyle = styleOverride || uma.style;
+      const styleNum = aptitudes[activeStyle] ?? 7;
+      const styleWarn = styleNum < 7 ? ` • ${STYLE_LABELS[activeStyle] || activeStyle} ${aptNumToGrade(styleNum)}` : '';
       if (track === 'Dirt') {
         const dirtNum = aptitudes.dirt;
         const mileNum = aptitudes.Mile;
@@ -2396,13 +2424,13 @@
       const rawRarity = Math.round(safeNum(raw.rarity, 3));
       const rarity = rawRarity >= 3 ? 3 : 2;
 
-      // Decode skill_array into Unique Lv, Gold skills, White skills, Green passives & Concentration
+      // Decode skill_array into Unique Lv, Gold skills, White skills, Green passives & Start Skill
       const skills = Array.isArray(raw.skill_array) ? raw.skill_array : [];
       let uniqueLvl = 1;
       let gold = 0;
       let white = 0;
       let green = 0;
-      let conc = false;
+      let startSkill = 'none';
       const decodedSkills = [];
 
       skills.forEach(sk => {
@@ -2443,25 +2471,36 @@
           });
           return;
         }
-        // 200491 / 200493: Concentration (Gold) / Focus (White)
-        if (sid === 200491 || sid === 200493) {
-          conc = true;
-          const cat = sid === 200491 ? 'gold' : 'white';
-          if (cat === 'gold') gold++;
-          else white++;
+        // 200491: Concentration (Gold) | 200493: Focus (White)
+        if (sid === 200491) {
+          startSkill = 'conc';
+          gold++;
           decodedSkills.push({
             id: sid,
-            category: cat,
+            category: 'gold',
             level: slv,
             isConc: true,
-            name: resolveDecodedSkillLabel(sid, cat, slv)
+            name: resolveDecodedSkillLabel(sid, 'gold', slv)
           });
           return;
         }
-        // Standard Gold vs White race skills (Gold skills end in 1 or 3 at 200330+)
+        if (sid === 200493) {
+          if (startSkill !== 'conc') startSkill = 'focus';
+          white++;
+          decodedSkills.push({
+            id: sid,
+            category: 'white',
+            level: slv,
+            isConc: true,
+            name: resolveDecodedSkillLabel(sid, 'white', slv)
+          });
+          return;
+        }
+        // Standard Gold vs White race skills (excluding standalone White skills ending in 1/3)
         if (sid >= 200330 && sid < 300000) {
           const lastDigit = sid % 10;
-          if (lastDigit === 1 || lastDigit === 3) {
+          const isGold = (lastDigit === 1 || lastDigit === 3) && !WHITE_ENDING_IN_1_IDS.has(sid);
+          if (isGold) {
             gold++;
             decodedSkills.push({
               id: sid,
@@ -2511,7 +2550,8 @@
         gold,
         white,
         green,
-        conc,
+        conc: startSkill !== 'none',
+        startSkill,
         decodedSkills,
         finish,
         winMargin: finish === 1 ? 1400 : 0,
@@ -2736,6 +2776,15 @@
       if (document.visibilityState === 'hidden') flushPendingPersistence();
     });
 
+    // Global Escape Key Dismissal for Open Modals
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        if (document.getElementById('swap-modal')?.classList.contains('open')) closeSwapModal();
+        if (document.getElementById('uma-modal')?.classList.contains('open')) closeUmaModal();
+        if (document.getElementById('json-modal')?.classList.contains('open')) closeJsonModal();
+      }
+    });
+
     function commitState({
       rebuildIndex = false,
       sanitize = false,
@@ -2817,34 +2866,34 @@
     function createSampleData() {
       const umas = [
         // SPRINT
-        { id: 'u1', charaBaseId: 1041, name: 'Sakura Bakushin O', rating: 20400, eligible: ['Sprint'], style: 'Front Runner', rarity: 3, uniqueLvl: 6, wit: 1320, gold: 7, white: 11, green: 3, conc: true, finish: 1, winMargin: 1600, timeBonus: 1500, rushed: false, rushedSec: 3 },
-        { id: 'u2', charaBaseId: 1038, name: 'Curren Chan (Wedding)', rating: 19600, eligible: ['Sprint'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 5, wit: 1240, gold: 6, white: 10, green: 3, conc: true, finish: 2, winMargin: 0, timeBonus: 1200, rushed: false, rushedSec: 3 },
-        { id: 'u3', charaBaseId: 1061, name: 'King Halo (Cheer)', rating: 19100, eligible: ['Sprint', 'Mile'], style: 'Late Surger', rarity: 3, uniqueLvl: 5, wit: 1180, gold: 5, white: 10, green: 2, conc: false, finish: 3, winMargin: 0, timeBonus: 1000, rushed: false, rushedSec: 3 },
+        { id: 'u1', charaBaseId: 1041, name: 'Sakura Bakushin O', rating: 20400, eligible: ['Sprint'], style: 'Front Runner', rarity: 3, uniqueLvl: 6, wit: 1320, gold: 7, white: 11, green: 3, conc: true, startSkill: 'conc', finish: 1, winMargin: 1600, timeBonus: 1500, rushed: false, rushedSec: 3 },
+        { id: 'u2', charaBaseId: 1038, name: 'Curren Chan (Wedding)', rating: 19600, eligible: ['Sprint'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 5, wit: 1240, gold: 6, white: 10, green: 3, conc: true, startSkill: 'conc', finish: 2, winMargin: 0, timeBonus: 1200, rushed: false, rushedSec: 3 },
+        { id: 'u3', charaBaseId: 1061, name: 'King Halo (Cheer)', rating: 19100, eligible: ['Sprint', 'Mile'], style: 'Late Surger', rarity: 3, uniqueLvl: 5, wit: 1180, gold: 5, white: 10, green: 2, conc: false, startSkill: 'none', finish: 3, winMargin: 0, timeBonus: 1000, rushed: false, rushedSec: 3 },
 
         // MILE
-        { id: 'u4', charaBaseId: 1010, name: 'Taiki Shuttle', rating: 20800, eligible: ['Mile', 'Sprint', 'Dirt'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 6, wit: 1300, gold: 7, white: 11, green: 3, conc: true, finish: 1, winMargin: 1400, timeBonus: 1400, rushed: false, rushedSec: 3 },
-        { id: 'u5', charaBaseId: 1020, name: 'Seiun Sky (Ballroom)', rating: 19900, eligible: ['Mile', 'Medium'], style: 'Front Runner', rarity: 3, uniqueLvl: 5, wit: 1250, gold: 6, white: 10, green: 2, conc: true, finish: 2, winMargin: 0, timeBonus: 1200, rushed: false, rushedSec: 3 },
-        { id: 'u6', charaBaseId: 1011, name: 'Grass Wonder', rating: 19200, eligible: ['Mile', 'Medium'], style: 'Late Surger', rarity: 2, uniqueLvl: 6, wit: 1210, gold: 5, white: 10, green: 3, conc: true, finish: 3, winMargin: 0, timeBonus: 1000, rushed: false, rushedSec: 3 },
+        { id: 'u4', charaBaseId: 1010, name: 'Taiki Shuttle', rating: 20800, eligible: ['Mile', 'Sprint', 'Dirt'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 6, wit: 1300, gold: 7, white: 11, green: 3, conc: true, startSkill: 'conc', finish: 1, winMargin: 1400, timeBonus: 1400, rushed: false, rushedSec: 3 },
+        { id: 'u5', charaBaseId: 1020, name: 'Seiun Sky (Ballroom)', rating: 19900, eligible: ['Mile', 'Medium'], style: 'Front Runner', rarity: 3, uniqueLvl: 5, wit: 1250, gold: 6, white: 10, green: 2, conc: true, startSkill: 'conc', finish: 2, winMargin: 0, timeBonus: 1200, rushed: false, rushedSec: 3 },
+        { id: 'u6', charaBaseId: 1011, name: 'Grass Wonder', rating: 19200, eligible: ['Mile', 'Medium'], style: 'Late Surger', rarity: 2, uniqueLvl: 6, wit: 1210, gold: 5, white: 10, green: 3, conc: true, startSkill: 'conc', finish: 3, winMargin: 0, timeBonus: 1000, rushed: false, rushedSec: 3 },
 
         // MEDIUM
-        { id: 'u7', charaBaseId: 1006, name: 'Oguri Cap (Christmas)', rating: 22100, eligible: ['Medium', 'Mile'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 6, wit: 1360, gold: 8, white: 12, green: 3, conc: true, finish: 1, winMargin: 1600, timeBonus: 1700, rushed: false, rushedSec: 3 },
-        { id: 'u8', charaBaseId: 1026, name: "Mihono Bourbon (Valentine's)", rating: 20700, eligible: ['Medium'], style: 'Front Runner', rarity: 3, uniqueLvl: 5, wit: 1290, gold: 6, white: 11, green: 3, conc: true, finish: 2, winMargin: 0, timeBonus: 1300, rushed: false, rushedSec: 3 },
-        { id: 'u9', charaBaseId: 1017, name: 'Symboli Rudolf (Festival)', rating: 20300, eligible: ['Medium', 'Long'], style: 'Late Surger', rarity: 3, uniqueLvl: 5, wit: 1240, gold: 6, white: 10, green: 2, conc: true, finish: 3, winMargin: 0, timeBonus: 1100, rushed: false, rushedSec: 3 },
+        { id: 'u7', charaBaseId: 1006, name: 'Oguri Cap (Christmas)', rating: 22100, eligible: ['Medium', 'Mile'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 6, wit: 1360, gold: 8, white: 12, green: 3, conc: true, startSkill: 'conc', finish: 1, winMargin: 1600, timeBonus: 1700, rushed: false, rushedSec: 3 },
+        { id: 'u8', charaBaseId: 1026, name: "Mihono Bourbon (Valentine's)", rating: 20700, eligible: ['Medium'], style: 'Front Runner', rarity: 3, uniqueLvl: 5, wit: 1290, gold: 6, white: 11, green: 3, conc: true, startSkill: 'conc', finish: 2, winMargin: 0, timeBonus: 1300, rushed: false, rushedSec: 3 },
+        { id: 'u9', charaBaseId: 1017, name: 'Symboli Rudolf (Festival)', rating: 20300, eligible: ['Medium', 'Long'], style: 'Late Surger', rarity: 3, uniqueLvl: 5, wit: 1240, gold: 6, white: 10, green: 2, conc: true, startSkill: 'conc', finish: 3, winMargin: 0, timeBonus: 1100, rushed: false, rushedSec: 3 },
 
         // LONG
-        { id: 'u10', charaBaseId: 1007, name: 'Gold Ship (Summer)', rating: 21500, eligible: ['Long', 'Medium'], style: 'End Closer', rarity: 3, uniqueLvl: 6, wit: 1270, gold: 7, white: 11, green: 3, conc: false, finish: 1, winMargin: 1500, timeBonus: 1500, rushed: false, rushedSec: 3 },
-        { id: 'u11', charaBaseId: 1068, name: 'Kitasan Black', rating: 21800, eligible: ['Long', 'Medium'], style: 'Front Runner', rarity: 3, uniqueLvl: 6, wit: 1330, gold: 7, white: 11, green: 3, conc: true, finish: 2, winMargin: 0, timeBonus: 1400, rushed: false, rushedSec: 3 },
-        { id: 'u12', charaBaseId: 1045, name: 'Super Creek (Halloween)', rating: 19800, eligible: ['Long'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 5, wit: 1200, gold: 6, white: 10, green: 3, conc: true, finish: 3, winMargin: 0, timeBonus: 1100, rushed: false, rushedSec: 3 },
+        { id: 'u10', charaBaseId: 1007, name: 'Gold Ship (Summer)', rating: 21500, eligible: ['Long', 'Medium'], style: 'End Closer', rarity: 3, uniqueLvl: 6, wit: 1270, gold: 7, white: 11, green: 3, conc: false, startSkill: 'none', finish: 1, winMargin: 1500, timeBonus: 1500, rushed: false, rushedSec: 3 },
+        { id: 'u11', charaBaseId: 1068, name: 'Kitasan Black', rating: 21800, eligible: ['Long', 'Medium'], style: 'Front Runner', rarity: 3, uniqueLvl: 6, wit: 1330, gold: 7, white: 11, green: 3, conc: true, startSkill: 'conc', finish: 2, winMargin: 0, timeBonus: 1400, rushed: false, rushedSec: 3 },
+        { id: 'u12', charaBaseId: 1045, name: 'Super Creek (Halloween)', rating: 19800, eligible: ['Long'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 5, wit: 1200, gold: 6, white: 10, green: 3, conc: true, startSkill: 'conc', finish: 3, winMargin: 0, timeBonus: 1100, rushed: false, rushedSec: 3 },
 
         // DIRT
-        { id: 'u13', charaBaseId: 1098, name: 'Copano Rickey', rating: 22400, eligible: ['Dirt', 'Mile'], style: 'Front Runner', rarity: 3, uniqueLvl: 6, wit: 1380, gold: 8, white: 12, green: 3, conc: true, finish: 1, winMargin: 1800, timeBonus: 1700, rushed: false, rushedSec: 3 },
-        { id: 'u14', charaBaseId: 1019, name: 'Agnes Digital', rating: 20500, eligible: ['Dirt', 'Mile'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 5, wit: 1260, gold: 6, white: 10, green: 2, conc: false, finish: 2, winMargin: 0, timeBonus: 1200, rushed: false, rushedSec: 3 },
-        { id: 'u15', charaBaseId: 1014, name: 'El Condor Pasa (Fantasy)', rating: 20200, eligible: ['Dirt', 'Mile'], style: 'Late Surger', rarity: 3, uniqueLvl: 5, wit: 1240, gold: 6, white: 10, green: 3, conc: true, finish: 3, winMargin: 0, timeBonus: 1100, rushed: false, rushedSec: 3 },
+        { id: 'u13', charaBaseId: 1098, name: 'Copano Rickey', rating: 22400, eligible: ['Dirt', 'Mile'], style: 'Front Runner', rarity: 3, uniqueLvl: 6, wit: 1380, gold: 8, white: 12, green: 3, conc: true, startSkill: 'conc', finish: 1, winMargin: 1800, timeBonus: 1700, rushed: false, rushedSec: 3 },
+        { id: 'u14', charaBaseId: 1019, name: 'Agnes Digital', rating: 20500, eligible: ['Dirt', 'Mile'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 5, wit: 1260, gold: 6, white: 10, green: 2, conc: false, startSkill: 'none', finish: 2, winMargin: 0, timeBonus: 1200, rushed: false, rushedSec: 3 },
+        { id: 'u15', charaBaseId: 1014, name: 'El Condor Pasa (Fantasy)', rating: 20200, eligible: ['Dirt', 'Mile'], style: 'Late Surger', rarity: 3, uniqueLvl: 5, wit: 1240, gold: 6, white: 10, green: 3, conc: true, startSkill: 'conc', finish: 3, winMargin: 0, timeBonus: 1100, rushed: false, rushedSec: 3 },
 
         // BENCH CANDIDATES
-        { id: 'u16', charaBaseId: 1013, name: 'Mejiro McQueen (End of the Skies)', rating: 20100, eligible: ['Medium', 'Long'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 5, wit: 1230, gold: 6, white: 10, green: 2, conc: true, finish: 2, winMargin: 0, timeBonus: 1200, rushed: false, rushedSec: 3 },
-        { id: 'u17', charaBaseId: 1046, name: 'Smart Falcon', rating: 21100, eligible: ['Dirt', 'Mile'], style: 'Front Runner', rarity: 3, uniqueLvl: 6, wit: 1310, gold: 6, white: 11, green: 3, conc: true, finish: 2, winMargin: 0, timeBonus: 1400, rushed: false, rushedSec: 3 },
-        { id: 'u18', charaBaseId: 1050, name: 'Narita Taishin', rating: 20000, eligible: ['Long', 'Medium'], style: 'End Closer', rarity: 3, uniqueLvl: 5, wit: 1260, gold: 6, white: 10, green: 2, conc: true, finish: 2, winMargin: 0, timeBonus: 1300, rushed: false, rushedSec: 3 }
+        { id: 'u16', charaBaseId: 1013, name: 'Mejiro McQueen (End of the Skies)', rating: 20100, eligible: ['Medium', 'Long'], style: 'Pace Chaser', rarity: 3, uniqueLvl: 5, wit: 1230, gold: 6, white: 10, green: 2, conc: true, startSkill: 'conc', finish: 2, winMargin: 0, timeBonus: 1200, rushed: false, rushedSec: 3 },
+        { id: 'u17', charaBaseId: 1046, name: 'Smart Falcon', rating: 21100, eligible: ['Dirt', 'Mile'], style: 'Front Runner', rarity: 3, uniqueLvl: 6, wit: 1310, gold: 6, white: 11, green: 3, conc: true, startSkill: 'conc', finish: 2, winMargin: 0, timeBonus: 1400, rushed: false, rushedSec: 3 },
+        { id: 'u18', charaBaseId: 1050, name: 'Narita Taishin', rating: 20000, eligible: ['Long', 'Medium'], style: 'End Closer', rarity: 3, uniqueLvl: 5, wit: 1260, gold: 6, white: 10, green: 2, conc: true, startSkill: 'conc', finish: 2, winMargin: 0, timeBonus: 1300, rushed: false, rushedSec: 3 }
       ];
 
       const lineup = {
@@ -2922,13 +2971,15 @@
           }).join('');
           panelHtml = `<div class="skill-drawer-panel">${chips}</div>`;
         } else {
+          const stSkill = normalizeStartSkill(uma);
           panelHtml = `
             <div class="skill-drawer-panel">
               <span class="sk-chip unique"><strong>[★]</strong> Unique Lv.${clamp(Math.round(safeNum(uma.uniqueLvl, 5)), 1, 6)}</span>
               <span class="sk-chip gold"><strong>[G]</strong> ${safeNum(uma.gold, 0)} Gold Skill(s)</span>
               <span class="sk-chip white"><strong>[W]</strong> ${safeNum(uma.white, 0)} White Skill(s)</span>
               <span class="sk-chip green"><strong>[Gr]</strong> ${safeNum(uma.green, 0)} Green Passive(s)</span>
-              ${uma.conc ? `<span class="sk-chip gold"><strong>[Start]</strong> Concentration / Focus</span>` : ''}
+              ${stSkill === 'conc' ? `<span class="sk-chip gold"><strong>[Start]</strong> Concentration (95%)</span>` : ''}
+              ${stSkill === 'focus' ? `<span class="sk-chip white"><strong>[Start]</strong> Focus (75%)</span>` : ''}
               <span style="width:100%;font-size:10px;color:var(--text-dim);margin-top:2px;">
                 Tip: Import <span class="mono">trained_chara_data.json</span> to inspect exact decoded skill names.
               </span>
@@ -2939,7 +2990,7 @@
 
       return `
         <div>
-          <button type="button" class="skill-drawer-toggle" onclick="toggleSkillDrawer('${safeId}')">
+          <button type="button" class="skill-drawer-toggle" data-action="toggle-skill-drawer" data-uma-id="${safeId}">
             <span>${isOpen ? '▾ Hide Skills' : '▸ Inspect Skills'} (${totalLogged}${list.length > 0 ? ' decoded' : ''})</span>
           </button>
           ${panelHtml}
@@ -2974,12 +3025,15 @@
         const wit = clamp(safeNum(u.wit, 1200), 1, 2000);
         const eligible = Array.isArray(u.eligible) && u.eligible.length > 0 ? u.eligible : ['Medium'];
         const norm = normalizeUmaAptitudesAndStats({ ...u, wit, eligible });
+        const startSkill = normalizeStartSkill(u);
         return {
           ...u,
           rating: clamp(safeNum(u.rating, 20000), 0, 50000),
           uniqueLvl: clamp(Math.round(safeNum(u.uniqueLvl, 5)), 1, 6),
           wit,
           eligible,
+          startSkill,
+          conc: startSkill !== 'none',
           excludedFromSolver: Boolean(u.excludedFromSolver),
           stats: norm.stats,
           aptitudes: norm.aptitudes
@@ -3243,7 +3297,7 @@
         }
 
         const cleanSnapLineup = sanitizeLineup(snap.lineup);
-        const liveEval = evaluateFullMatch(cleanSnapLineup, state.scoreMode);
+        const liveEval = evaluateFullMatch(cleanSnapLineup, state.scoreMode, snap.runnerFinishes || null);
         const scoreDiff = liveEval.grandTotal - currentMatch.grandTotal;
         const targetDelta = liveEval.grandTotal - retentionTarget;
         const rank = getTeamRankBadge(liveEval.nums.ownRating);
@@ -3325,7 +3379,7 @@
       return oppRating / denom;
     }
 
-    function getEffectiveNumbers(customLineup = state.lineup) {
+    function getEffectiveNumbers(customLineup = state.lineup, runnerOverrides = null) {
       let rawOwnRating = 0;
       let ownRating = 0;
       let activeCount = 0;
@@ -3337,7 +3391,9 @@
         (customLineup[t] || []).forEach(id => {
           const u = umaById.get(id);
           if (u) {
-            const eff = computeUmaEffectiveTeamRating(u, t);
+            const ov = runnerOverrides && runnerOverrides[id] ? runnerOverrides[id] : null;
+            const styleOverride = ov && STYLES.includes(ov.style) ? ov.style : null;
+            const eff = computeUmaEffectiveTeamRating(u, t, styleOverride);
             rawOwnRating += eff.rawRating;
             ownRating += eff.effectiveRating;
             if (eff.surfGrade >= 8) surfSCount++;
@@ -3369,15 +3425,32 @@
       };
     }
 
-    function evaluateSingleUma(uma, hasStyleOverlap = false, mode = state.scoreMode) {
+    function getTrackOffAptitudePenalty(uma, track, styleOverride = null) {
+      if (!uma || !track) return 0;
+      const { aptitudes } = normalizeUmaAptitudesAndStats(uma);
+      const surfGrade = track === 'Dirt' ? aptitudes.dirt : aptitudes.turf;
+      const distGrade = track === 'Dirt' ? aptitudes.Mile : (aptitudes[track] ?? 7);
+      const activeStyle = styleOverride || uma.style;
+      const styleGrade = aptitudes[activeStyle] ?? 7;
+
+      let penalty = 0;
+      if (surfGrade < 7) penalty += (7 - surfGrade) * 2500;
+      if (distGrade < 7) penalty += (7 - distGrade) * 2500;
+      if (styleGrade < 6) penalty += (6 - styleGrade) * 1200;
+      return penalty;
+    }
+
+    function evaluateSingleUma(uma, hasStyleOverlap = false, mode = state.scoreMode, track = null, runnerOverride = null) {
       const wit = clamp(safeNum(uma.wit, 1000), 1, 2000);
       const rawWitProb = clamp(Math.max(0.20, 1 - 90 / Math.max(1, wit)), 0.20, 1.0);
       const witProb = mode === 'ceiling' ? 1.0 : rawWitProb;
 
-      const place = clamp(Math.round(safeNum(uma.finish, 6)), 1, 12);
+      const rawPlace = runnerOverride && runnerOverride.finish !== undefined ? runnerOverride.finish : uma.finish;
+      const place = clamp(Math.round(safeNum(rawPlace, 6)), 1, 12);
       const finishPts = getFinishPoints(place);
 
-      const winMarginPts = place === 1 ? clamp(safeNum(uma.winMargin, 0), 0, 5000) : 0;
+      const rawMargin = runnerOverride && runnerOverride.winMargin !== undefined ? runnerOverride.winMargin : uma.winMargin;
+      const winMarginPts = place === 1 ? clamp(safeNum(rawMargin, 0), 0, 5000) : 0;
 
       const lvl = clamp(Math.round(safeNum(uma.uniqueLvl, 1)), 1, 6);
       const baseStart = safeNum(uma.rarity, 3) >= 3 ? 2000 : 1500;
@@ -3387,21 +3460,31 @@
       const goldCount = Math.max(0, safeNum(uma.gold, 0));
       const whiteCount = Math.max(0, safeNum(uma.white, 0));
       const greenCount = Math.max(0, safeNum(uma.green, 0));
-      const greenProb = mode === 'ceiling' ? 1.0 : 0.60;
+      const greenProb = mode === 'ceiling' ? 1.0 : 0.90;
 
       const goldPts = goldCount * 1200 * witProb;
       const whitePts = whiteCount * 500 * witProb;
       const greenPts = greenCount * 500 * greenProb;
 
+      const stSkill = normalizeStartSkill(uma);
       const strongStartProb = mode === 'ceiling'
         ? 1.0
-        : (uma.conc ? (0.95 * rawWitProb + 0.35 * (1 - rawWitProb)) : 0.35);
+        : stSkill === 'conc'
+          ? (0.95 * rawWitProb + 0.35 * (1 - rawWitProb))
+          : stSkill === 'focus'
+            ? (0.75 * rawWitProb + 0.35 * (1 - rawWitProb))
+            : 0.35;
       const strongStartPts = 1000 * strongStartProb;
 
       const positioningPts = hasStyleOverlap ? 0 : 2000;
       const timeBonusPts = clamp(safeNum(uma.timeBonus, 0), 0, 2000);
 
-      const baseScore = finishPts + winMarginPts + uniquePts + goldPts + whitePts + greenPts + strongStartPts + positioningPts + timeBonusPts;
+      const effectiveStyle = (runnerOverride && STYLES.includes(runnerOverride.style)) ? runnerOverride.style : uma.style;
+      const offAptPenalty = track ? getTrackOffAptitudePenalty(uma, track, effectiveStyle) : 0;
+      const baseScore = Math.max(
+        0,
+        finishPts + winMarginPts + uniquePts + goldPts + whitePts + greenPts + strongStartPts + positioningPts + timeBonusPts - offAptPenalty
+      );
 
       const rushedPenalty = (mode !== 'ceiling' && uma.rushed)
         ? (500 + 100 * clamp(safeNum(uma.rushedSec, 0), 0, 30))
@@ -3418,22 +3501,29 @@
         strongStartPts,
         positioningPts,
         timeBonusPts,
+        offAptPenalty,
         baseScore,
         rushedPenalty
       };
     }
 
-    function evaluateTrack(track, ids, nums, mode = state.scoreMode) {
+    function evaluateTrack(track, ids, nums, mode = state.scoreMode, runnerOverrides = null) {
       const trackIdx = TRACKS.indexOf(track);
       const winstreakBonus = [0, 0.02, 0.03, 0.04, 0.05][trackIdx] || 0;
+      const getOverride = id => (runnerOverrides && runnerOverrides[id] ? runnerOverrides[id] : null);
+      const getEffStyle = (u, ov) => (ov && STYLES.includes(ov.style) ? ov.style : u.style);
+      const getEffFinish = (u, ov) => clamp(Math.round(safeNum(ov && ov.finish !== undefined ? ov.finish : u.finish, 6)), 1, 12);
+
       const runners = (ids || []).map(id => umaById.get(id)).filter(Boolean);
 
       const styleGroups = {};
       (ids || []).forEach((id, slotIdx) => {
         const u = umaById.get(id);
         if (!u) return;
-        if (!styleGroups[u.style]) styleGroups[u.style] = [];
-        styleGroups[u.style].push({ uma: u, slotIdx });
+        const ov = getOverride(id);
+        const effStyle = getEffStyle(u, ov);
+        if (!styleGroups[effStyle]) styleGroups[effStyle] = [];
+        styleGroups[effStyle].push({ uma: u, slotIdx, ov });
       });
 
       const duplicateIds = new Set();
@@ -3443,7 +3533,7 @@
         if (list.length > 1) {
           duplicateStyles.push(style);
           const weightedScore = item =>
-            evaluateSingleUma(item.uma, false, mode).baseScore * (1 + (item.slotIdx === 0 ? 0.10 : 0));
+            evaluateSingleUma(item.uma, false, mode, track, item.ov).baseScore * (1 + (item.slotIdx === 0 ? 0.10 : 0));
           const sorted = [...list].sort((a, b) => weightedScore(b) - weightedScore(a));
           for (let i = 1; i < sorted.length; i++) {
             duplicateIds.add(sorted[i].uma.id);
@@ -3453,7 +3543,7 @@
 
       const finishCounts = {};
       runners.forEach(u => {
-        const p = clamp(Math.round(safeNum(u.finish, 6)), 1, 12);
+        const p = getEffFinish(u, getOverride(u.id));
         finishCounts[p] = (finishCounts[p] || 0) + 1;
       });
       const hasDuplicateFinishes = Object.values(finishCounts).some(c => c > 1);
@@ -3461,7 +3551,7 @@
       let sweepBonus = 0;
       if (runners.length === 3) {
         const finishes = runners
-          .map(u => clamp(Math.round(safeNum(u.finish, 6)), 1, 12))
+          .map(u => getEffFinish(u, getOverride(u.id)))
           .sort((a, b) => a - b);
         if (finishes[0] === 1 && finishes[1] === 2 && finishes[2] === 3) {
           sweepBonus = 5000;
@@ -3478,10 +3568,11 @@
         if (!uma) {
           return { uma: null, slotIdx, isAce: slotIdx === 0 };
         }
+        const ov = getOverride(uma.id);
         const isAce = slotIdx === 0;
         const aceBonus = isAce ? 0.10 : 0;
         const hasOverlap = duplicateIds.has(uma.id);
-        const ev = evaluateSingleUma(uma, hasOverlap, mode);
+        const ev = evaluateSingleUma(uma, hasOverlap, mode, track, ov);
 
         const multiplier = 1 + nums.oppBonus + nums.supportBonus + aceBonus + winstreakBonus;
         const finalScore = Math.max(0, (ev.baseScore + sweepShare) * multiplier - ev.rushedPenalty);
@@ -3498,7 +3589,7 @@
         };
       });
 
-      const wonTrack = runners.some(u => clamp(Math.round(safeNum(u.finish, 6)), 1, 12) === 1);
+      const wonTrack = runners.some(u => getEffFinish(u, getOverride(u.id)) === 1);
 
       return {
         track,
@@ -3513,15 +3604,15 @@
       };
     }
 
-    function evaluateFullMatch(customLineup = state.lineup, mode = state.scoreMode) {
-      const nums = getEffectiveNumbers(customLineup);
+    function evaluateFullMatch(customLineup = state.lineup, mode = state.scoreMode, runnerOverrides = null) {
+      const nums = getEffectiveNumbers(customLineup, runnerOverrides);
       const tracks = {};
       let sumTracks = 0;
       let wins = 0;
       let overlapCount = 0;
 
       TRACKS.forEach(t => {
-        const res = evaluateTrack(t, customLineup[t] || [], nums, mode);
+        const res = evaluateTrack(t, customLineup[t] || [], nums, mode, runnerOverrides);
         tracks[t] = res;
         sumTracks += res.trackTotal;
         if (res.wonTrack) wins++;
@@ -3629,21 +3720,45 @@
         const openSlotIndices = [0, 1, 2].filter(idx => !trackPins[idx]);
         const neededOpen = openSlotIndices.length;
 
+        const isAtLeastGradeBForTrack = u => {
+          const { aptitudes } = normalizeUmaAptitudesAndStats(u);
+          const surfGrade = track === 'Dirt' ? aptitudes.dirt : aptitudes.turf;
+          const distGrade = track === 'Dirt' ? aptitudes.Mile : (aptitudes[track] ?? 7);
+          return surfGrade >= 6 && distGrade >= 6;
+        };
+
         let rawEligible = sortedByBase.filter(u =>
           !u.excludedFromSolver &&
           Array.isArray(u.eligible) &&
           u.eligible.includes(track) &&
+          isAtLeastGradeBForTrack(u) &&
           ((umaBitMask.get(u.id) & globalPinnedCharMask) === 0n)
         );
 
+        // Only expand to non-tagged B-grade runners if fewer than neededOpen exist; never allow < Rank B sandbagging unless roster has < 3 total runners
         if (rawEligible.length < neededOpen) {
-          const extras = sortedByBase.filter(u =>
+          const bGradeExtras = sortedByBase.filter(u =>
+            !u.excludedFromSolver &&
+            isAtLeastGradeBForTrack(u) &&
+            ((umaBitMask.get(u.id) & globalPinnedCharMask) === 0n) &&
+            !rawEligible.some(e => e.id === u.id)
+          );
+          rawEligible = [...rawEligible, ...bGradeExtras].slice(0, 18);
+        }
+
+        if (rawEligible.length < neededOpen && sortedByBase.length <= 4) {
+          const lowAptExtras = sortedByBase.filter(u =>
             !u.excludedFromSolver &&
             ((umaBitMask.get(u.id) & globalPinnedCharMask) === 0n) &&
             !rawEligible.some(e => e.id === u.id)
           );
-          rawEligible = [...rawEligible, ...extras].slice(0, 18);
+          rawEligible = [...rawEligible, ...lowAptExtras].slice(0, 18);
         }
+
+        const trackNetBase = u => {
+          const ev = evaluateSingleUma(u, false, mode, track);
+          return ev.baseScore - ev.rushedPenalty;
+        };
 
         // Collapse multiple training runs of the same (Character + Style) down to the single strongest run for this track
         const bestByCharaStyle = new Map();
@@ -3651,13 +3766,13 @@
           const u = rawEligible[i];
           const key = `${getCharaIdentityKey(u)}|${u.style}`;
           const prev = bestByCharaStyle.get(key);
-          if (!prev || precomputedBase.get(u.id) > precomputedBase.get(prev.id)) {
+          if (!prev || trackNetBase(u) > trackNetBase(prev)) {
             bestByCharaStyle.set(key, u);
           }
         }
 
         const deduped = Array.from(bestByCharaStyle.values())
-          .sort((a, b) => precomputedBase.get(b.id) - precomputedBase.get(a.id));
+          .sort((a, b) => trackNetBase(b) - trackNetBase(a));
 
         // Cap candidate pool per track to top 18 (ensuring style diversity) so C(18,k) stays fast
         const capped = [];
@@ -3854,11 +3969,17 @@
               }
             }
           }
+          const isGradeBPlus = u => {
+            const { aptitudes } = normalizeUmaAptitudesAndStats(u);
+            const sG = t === 'Dirt' ? aptitudes.dirt : aptitudes.turf;
+            const dG = t === 'Dirt' ? aptitudes.Mile : (aptitudes[t] ?? 7);
+            return sG >= 6 && dG >= 6;
+          };
           for (let idx = 0; idx < 3; idx++) {
             if (slotIds[idx]) continue;
             for (let i = 0; i < sortedByBase.length; i++) {
               const u = sortedByBase[i];
-              if (u.excludedFromSolver) continue;
+              if (u.excludedFromSolver || !isGradeBPlus(u)) continue;
               const bit = umaBitMask.get(u.id);
               if (((usedMask | fallbackMask | globalPinnedCharMask) & bit) === 0n) {
                 slotIds[idx] = u.id;
@@ -3891,6 +4012,7 @@
       return {
         proposedLineup: bestLineup,
         pinnedCount: allPinnedIds.size,
+        hitNodeCap: nodesVisited > MAX_SEARCH_NODES,
         before,
         after,
         delta: after.grandTotal - before.grandTotal
@@ -3972,6 +4094,11 @@
       const uma = umaById.get(id);
       if (!uma) return;
       uma[field] = value;
+      if (field === 'startSkill') {
+        uma.conc = value !== 'none';
+      } else if (field === 'conc') {
+        uma.startSkill = value ? 'conc' : 'none';
+      }
       if (field === 'wit' && uma.stats) {
         uma.stats.wit = clamp(Math.round(safeNum(value, 1200)), 1, 2000);
       }
@@ -4173,7 +4300,16 @@
     function handlePoolTrackFilter(val) {
       state.poolFilterTrack = val;
       state.poolVisibleLimit = 40;
-      scheduleRender(false);
+      const chipsWrap = document.getElementById('pool-track-chips');
+      const gridContainer = document.getElementById('pool-grid-container');
+      if (chipsWrap && gridContainer) {
+        chipsWrap.querySelectorAll('[data-pool-track]').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.poolTrack === val);
+        });
+        gridContainer.innerHTML = buildPoolGridHtml();
+      } else {
+        scheduleRender(false);
+      }
     }
 
     function handlePoolSortChange(val) {
@@ -4351,7 +4487,7 @@
         const deltaColor = trackDelta > 0 ? '#34d399' : (trackDelta < 0 ? '#fda4af' : 'var(--text-muted)');
         const deltaStr = `${trackDelta >= 0 ? '+' : ''}${trackDelta.toLocaleString()}`;
         return `
-          <button type="button" onclick="confirmSwap('${safeId}')"
+          <button type="button" data-action="confirm-swap" data-uma-id="${safeId}"
             style="width:100%;text-align:left;padding:12px;border-radius:12px;background:var(--bg-input);border:1px solid ${loc ? 'var(--border-strong)' : 'var(--border)'};color:#fff;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
             <div style="min-width:0;flex:1;">
               <div style="font-weight:800;font-size:14px;">${escapeHtml(u.name)}</div>
@@ -4465,7 +4601,7 @@
         document.getElementById('f-win-margin').value = String(safeNum(u.winMargin, 0));
         document.getElementById('f-time').value = u.timeBonus || 0;
         document.getElementById('f-rushed-sec').value = u.rushedSec || 3;
-        document.getElementById('f-conc').checked = !!u.conc;
+        document.getElementById('f-start-skill').value = normalizeStartSkill(u);
         document.getElementById('f-rushed').checked = !!u.rushed;
       } else {
         document.getElementById('uma-modal-title').textContent = 'Add Trained Uma to Pool';
@@ -4498,7 +4634,7 @@
         document.getElementById('f-win-margin').value = '0';
         document.getElementById('f-time').value = 1300;
         document.getElementById('f-rushed-sec').value = 3;
-        document.getElementById('f-conc').checked = true;
+        document.getElementById('f-start-skill').value = 'conc';
         document.getElementById('f-rushed').checked = false;
       }
       document.getElementById('uma-modal').classList.add('open');
@@ -4517,6 +4653,7 @@
       const eligible = Array.from(document.querySelectorAll('.f-dist:checked')).map(cb => cb.value);
       const finishVal = clamp(Math.round(safeNum(document.getElementById('f-finish').value, 1)), 1, 12);
       const witVal = clamp(safeNum(document.getElementById('f-wit').value, 1200), 1, 2000);
+      const startSkillVal = document.getElementById('f-start-skill').value || 'none';
 
       const entry = {
         id: id || ('u-' + Date.now()),
@@ -4557,7 +4694,8 @@
         winMargin: finishVal === 1 ? clamp(safeNum(document.getElementById('f-win-margin').value, 1400), 0, 5000) : 0,
         timeBonus: clamp(safeNum(document.getElementById('f-time').value, 0), 0, 2000),
         rushedSec: clamp(safeNum(document.getElementById('f-rushed-sec').value, 0), 0, 30),
-        conc: document.getElementById('f-conc').checked,
+        startSkill: startSkillVal,
+        conc: startSkillVal !== 'none',
         rushed: document.getElementById('f-rushed').checked
       };
 
@@ -5170,235 +5308,254 @@
         <div class="warning-banner" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
           <div>
             <strong>⚠️ Duplicate Finish Placement on ${sel}:</strong>
-            Two or more runners on this track share the exact same finishing position (e.g., multiple 1st places).
+            Two or more runners on this track share the same finishing rank. Use <strong>Normalize Finishes</strong> to set realistic 1st / 2nd / 3rd placements.
           </div>
-          <button type="button" class="chip-btn" style="border-color:rgba(245,158,11,0.6);color:#fde68a;" onclick="quickOrderTrackFinishes('${sel}', 'strength')">⚡ Rank 1-2-3 by Strength</button>
+          <button type="button" class="chip-btn active" style="min-height:40px;flex-shrink:0;" onclick="normalizeRealisticFinishes(false)">Fix Finishes</button>
         </div>
       ` : '';
 
-      const slotsHtml = tr.slots.map(slot => {
+      const cardsHtml = tr.slots.map(slot => {
         const { uma, slotIdx, isAce, hasOverlap, ev, multiplier, finalScore } = slot;
-
         if (!uma) {
           return `
-            <article class="card" style="display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;min-height:240px;border-style:dashed;">
-              <div style="font-size:12px;font-weight:800;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px;">
-                ${sel} Slot ${slotIdx + 1}${isAce ? ' (Ace +10%)' : ''}
-              </div>
-              <div style="font-size:14px;font-weight:700;color:var(--text-dim);margin-bottom:14px;">Unassigned Slot</div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+            <article class="card">
+              <div class="uma-header">
+                <span style="font-weight:800;color:var(--text-muted);">${isAce ? '👑 Ace Slot (Empty)' : `Slot ${slotIdx + 1} (Empty)`}</span>
                 <button type="button" class="primary-btn" onclick="openSwapModal('${sel}', ${slotIdx})">+ Assign Uma</button>
-                ${state.umas.length === 0 ? `<button type="button" class="accent-btn" onclick="openJsonModal()">📥 Import JSON</button>` : ''}
               </div>
+              <p style="font-size:13px;color:var(--text-dim);margin:0;">Tap Assign Uma to select a runner from your roster.</p>
             </article>
           `;
         }
 
         const safeId = escapeHtml(uma.id);
-        const pinned = isSlotPinned(sel, slotIdx);
-        const witPct = (ev.witProb * 100).toFixed(1);
-        const isFirst = clamp(Math.round(safeNum(uma.finish, 1)), 1, 12) === 1;
-        const currentMargin = safeNum(uma.winMargin, 0);
-        const offAptWarning = getOffAptitudeWarning(uma, sel);
+        const isPinned = isSlotPinned(sel, slotIdx);
+        const styleCounts = {};
+        tr.slots.forEach(s => {
+          if (s.uma) styleCounts[s.uma.style] = (styleCounts[s.uma.style] || 0) + 1;
+        });
+
+        const styleBtnsHtml = STYLES.map(st => {
+          const active = uma.style === st;
+          const dup = active && (styleCounts[st] || 0) > 1;
+          return `
+            <button type="button" class="style-btn ${active ? 'active' : ''} ${dup ? 'dup' : ''}"
+              data-action="set-uma-style" data-uma-id="${safeId}" data-style="${escapeHtml(st)}">
+              ${STYLE_LABELS[st]}
+            </button>
+          `;
+        }).join('');
+
+        const offAptMsg = getOffAptitudeWarning(uma, sel);
+        const effRatingInfo = computeUmaEffectiveTeamRating(uma, sel);
+        const aptDeltaSign = effRatingInfo.aptDelta >= 0 ? '+' : '';
+        const aptDeltaColor = effRatingInfo.aptDelta > 0 ? '#6ee7b7' : (effRatingInfo.aptDelta < 0 ? '#fda4af' : 'var(--text-muted)');
+        const activeStyle = STYLES.includes(uma.style) ? uma.style : 'Pace Chaser';
+        const { aptitudes } = normalizeUmaAptitudesAndStats(uma);
+        const currentStyleApt = aptitudes[activeStyle] ?? 7;
 
         return `
-          <article class="card ${isAce ? 'ace' : ''} ${hasOverlap ? 'overlap-warn' : ''}" style="${pinned ? 'box-shadow:0 0 0 1px rgba(6,182,212,0.55);' : ''}">
+          <article class="card ${isAce ? 'ace' : ''} ${hasOverlap ? 'overlap-warn' : ''}" style="${isPinned ? 'border-color:rgba(6,182,212,0.65);' : ''}">
             <div class="uma-header">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 ${isAce
                   ? `<span class="ace-pill">👑 ACE (+10%)</span>`
-                  : `<button type="button" class="crown-btn" onclick="promoteToAce('${sel}', ${slotIdx})">👑 Crown Ace</button>`
+                  : `<button type="button" class="crown-btn" onclick="promoteToAce('${sel}', ${slotIdx})">👑 Make Ace</button>`
                 }
-                <button type="button" class="pin-btn ${pinned ? 'pinned' : ''}"
-                  title="${pinned ? 'Pinned for Auto-Optimizer (Click to unlock)' : 'Pin/Lock slot for Auto-Optimizer'}"
+                <button type="button" class="pin-btn ${isPinned ? 'pinned' : ''}"
+                  title="${isPinned ? 'Unlock slot so Optimizer can move this Uma' : 'Lock Uma in this exact slot for Auto-Optimizer'}"
                   onclick="togglePinSlot('${sel}', ${slotIdx})">
-                  ${pinned ? '🔒 Pinned' : '🔓 Pin'}
+                  ${isPinned ? '🔒 Locked' : '🔓 Lock'}
                 </button>
               </div>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <div class="mono" style="text-align:right;">
-                  <div style="font-size:18px;font-weight:900;color:${isAce ? '#fbbf24' : '#ffffff'};">${Math.round(finalScore).toLocaleString()}</div>
-                  <div style="font-size:10px;color:var(--text-muted);">×${multiplier.toFixed(2)} Mult</div>
-                </div>
+              <div style="display:flex;gap:6px;">
                 <button type="button" class="swap-btn" onclick="openSwapModal('${sel}', ${slotIdx})">Swap</button>
-                <button type="button" class="step-btn" style="width:38px;height:44px;font-size:14px;" title="Unassign Slot" onclick="unassignSlot('${sel}', ${slotIdx})">✕</button>
+                <button type="button" class="step-btn" style="width:44px;height:44px;" onclick="unassignSlot('${sel}', ${slotIdx})" title="Unassign">✕</button>
               </div>
             </div>
 
-            ${offAptWarning ? `<div class="off-apt-pill">⚠️ ${escapeHtml(offAptWarning)}</div>` : ''}
-
-            <div class="field-group" style="margin-top:6px;">
-              <div class="field-label">
-                <span>Uma Name</span>
-                ${hasOverlap ? '<span style="color:#fbbf24;font-weight:800;">⚠️ Style Overlap (0 Pos)</span>' : '<span style="color:#6ee7b7;">✓ Style Leader (+2,000)</span>'}
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:8px;">
+              <div style="min-width:0;flex:1;">
+                <div style="font-size:17px;font-weight:900;line-height:1.25;">${escapeHtml(uma.name)}</div>
+                ${offAptMsg ? `<div class="off-apt-pill">⚠️ ${escapeHtml(offAptMsg)}</div>` : ''}
+                ${renderUmaAptitudesAndStatsHtml(uma, sel)}
+                ${renderDecodedSkillsDrawerHtml(uma)}
               </div>
-              <input type="text" class="text-input" value="${escapeHtml(uma.name)}"
-                onchange="updateUmaField('${safeId}', 'name', this.value, true)" />
-              ${renderUmaAptitudesAndStatsHtml(uma, sel)}
-              ${renderDecodedSkillsDrawerHtml(uma)}
+              <div style="text-align:right;flex-shrink:0;">
+                <div class="mono" style="font-size:21px;font-weight:900;color:${isAce ? '#fbbf24' : '#ffffff'};">${Math.round(finalScore).toLocaleString()}</div>
+                <div class="mono" style="font-size:11px;color:var(--text-muted);">${multiplier.toFixed(2)}x Mult</div>
+              </div>
             </div>
 
+            <!-- Running Style Selector -->
             <div class="field-group">
               <div class="field-label">
-                <span>Running Style</span>
-                ${(() => {
-                  const norm = normalizeUmaAptitudesAndStats(uma);
-                  const stGrade = norm.aptitudes[uma.style] ?? 7;
-                  const modPct = Math.round((APT_STYLE_MOD[stGrade] ?? 0) * 100);
-                  const modStr = modPct > 0 ? `+${modPct}%` : `${modPct}%`;
-                  return `<button type="button" class="apt-badge ${aptGradeBadgeClass(stGrade)}" style="cursor:pointer;" title="Tap to cycle Running Style Aptitude (S / A / B / C)" onclick="cycleUmaStyleAptitude('${safeId}')">Style Apt: ${aptNumToGrade(stGrade)} (${modStr}) ↻</button>`;
-                })()}
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <span>Running Style</span>
+                  <button type="button" class="apt-badge ${aptGradeBadgeClass(currentStyleApt)}"
+                    style="cursor:pointer;min-height:24px;padding:0 7px;"
+                    title="Tap to cycle ${STYLE_LABELS[activeStyle]} aptitude grade (A → S → B → C)"
+                    data-action="cycle-style-apt" data-uma-id="${safeId}">
+                    ${STYLE_LABELS[activeStyle]} Apt: ${aptNumToGrade(currentStyleApt)} ↻
+                  </button>
+                </div>
+                <span style="color:${hasOverlap ? '#fbbf24' : '#6ee7b7'};">${hasOverlap ? '⚠️ Overlap (-2,000)' : '✓ +2,000 Positioning'}</span>
               </div>
-              <div class="style-grid">
-                ${STYLES.map(st => {
-                  const active = uma.style === st;
-                  return `
-                    <button type="button" class="style-btn ${active ? 'active' : ''} ${active && hasOverlap ? 'dup' : ''}"
-                      onclick="updateUmaField('${safeId}', 'style', '${st}', true)">
-                      ${STYLE_LABELS[st]}
-                    </button>
-                  `;
-                }).join('')}
-              </div>
+              <div class="style-grid">${styleBtnsHtml}</div>
             </div>
 
+            <!-- Rating & Base Rarity -->
             <div class="grid-2 field-group">
               <div>
-                <div class="field-label">
-                  <span>Evaluation Rating</span>
-                  ${(() => {
-                    const effR = computeUmaEffectiveTeamRating(uma, sel);
-                    const d = effR.aptDelta;
-                    if (d === 0) return `<span class="mono" style="color:var(--text-dim);">Team: ${effR.effectiveRating.toLocaleString()}</span>`;
-                    return `<span class="mono" style="color:${d > 0 ? '#6ee7b7' : '#fda4af'};">Team: ${effR.effectiveRating.toLocaleString()} (${d > 0 ? '+' : ''}${d.toLocaleString()})</span>`;
-                  })()}
-                </div>
-                <input type="number" min="0" max="50000" step="100" class="text-input mono"
-                  value="${safeNum(uma.rating, 20000)}"
-                  onchange="updateUmaField('${safeId}', 'rating', this.value, true)" />
+                <label class="field-label" style="gap:4px;">
+                  <span>Eval Rating</span>
+                  <span class="mono" style="font-size:10px;color:${aptDeltaColor};" title="Team Rating contribution on ${sel} including Turf/Dirt, Distance &amp; Style aptitudes">
+                    Team: ${effRatingInfo.effectiveRating.toLocaleString()} (${aptDeltaSign}${effRatingInfo.aptDelta.toLocaleString()})
+                  </span>
+                </label>
+                <input type="number" min="0" max="50000" step="100" class="text-input mono" value="${safeNum(uma.rating, 0)}"
+                  data-action="update-uma-num" data-uma-id="${safeId}" data-field="rating" />
               </div>
               <div>
-                <div class="field-label"><span>Base Rarity</span></div>
-                <select class="select-input" onchange="updateUmaField('${safeId}', 'rarity', Number(this.value), true)">
-                  <option value="3" ${safeNum(uma.rarity, 3) >= 3 ? 'selected' : ''}>3★+ (2,000–2,600)</option>
-                  <option value="2" ${safeNum(uma.rarity, 3) < 3 ? 'selected' : ''}>1–2★ (1,500–2,100)</option>
+                <label class="field-label">Base Rarity</label>
+                <select class="select-input" data-action="update-uma-num" data-uma-id="${safeId}" data-field="rarity">
+                  <option value="3" ${safeNum(uma.rarity, 3) >= 3 ? 'selected' : ''}>3★+ (2k–2.6k)</option>
+                  <option value="2" ${safeNum(uma.rarity, 3) < 3 ? 'selected' : ''}>1–2★ (1.5k–2.1k)</option>
                 </select>
               </div>
             </div>
 
+            <!-- Wit & Unique Skill Lv -->
             <div class="grid-2 field-group">
               <div class="stepper">
-                <button type="button" class="step-btn" onclick="stepUmaField('${safeId}', 'wit', -50, 1, 2000)">−</button>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="wit" data-delta="-20" data-min="1" data-max="2000">−</button>
                 <div class="step-val">
-                  <span class="step-val-title">Wit (${witPct}%)</span>
+                  <span class="step-val-title">Wit (${(ev.witProb * 100).toFixed(1)}%)</span>
                   <span class="step-val-num mono">${safeNum(uma.wit, 1000)}</span>
                 </div>
-                <button type="button" class="step-btn" onclick="stepUmaField('${safeId}', 'wit', 50, 1, 2000)">+</button>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="wit" data-delta="20" data-min="1" data-max="2000">+</button>
               </div>
 
               <div class="stepper">
-                <button type="button" class="step-btn" onclick="stepUmaField('${safeId}', 'uniqueLvl', -1, 1, 6)">−</button>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="uniqueLvl" data-delta="-1" data-min="1" data-max="6">−</button>
                 <div class="step-val">
-                  <span class="step-val-title">Unique Lv (1–6)</span>
-                  <span class="step-val-num mono">Lv.${clamp(Math.round(safeNum(uma.uniqueLvl, 5)), 1, 6)}</span>
+                  <span class="step-val-title">Unique Lv</span>
+                  <span class="step-val-num mono">Lv.${clamp(Math.round(safeNum(uma.uniqueLvl, 1)), 1, 6)}</span>
                 </div>
-                <button type="button" class="step-btn" onclick="stepUmaField('${safeId}', 'uniqueLvl', 1, 1, 6)">+</button>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="uniqueLvl" data-delta="1" data-min="1" data-max="6">+</button>
               </div>
             </div>
 
+            <!-- Gold, White, Green Skills -->
             <div class="grid-3 field-group">
               <div class="stepper">
-                <button type="button" class="step-btn" style="width:36px;" onclick="stepUmaField('${safeId}', 'gold', -1, 0, 25)">−</button>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="gold" data-delta="-1" data-min="0" data-max="25">−</button>
                 <div class="step-val">
-                  <span class="step-val-title" style="color:#fbbf24;">Gold</span>
-                  <span class="step-val-num mono">${safeNum(uma.gold, 0)}</span>
+                  <span class="step-val-title">Gold</span>
+                  <span class="step-val-num mono" style="color:var(--gold-light);">${safeNum(uma.gold, 0)}</span>
                 </div>
-                <button type="button" class="step-btn" style="width:36px;" onclick="stepUmaField('${safeId}', 'gold', 1, 0, 25)">+</button>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="gold" data-delta="1" data-min="0" data-max="25">+</button>
               </div>
 
               <div class="stepper">
-                <button type="button" class="step-btn" style="width:36px;" onclick="stepUmaField('${safeId}', 'white', -1, 0, 35)">−</button>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="white" data-delta="-1" data-min="0" data-max="35">−</button>
                 <div class="step-val">
                   <span class="step-val-title">White</span>
                   <span class="step-val-num mono">${safeNum(uma.white, 0)}</span>
                 </div>
-                <button type="button" class="step-btn" style="width:36px;" onclick="stepUmaField('${safeId}', 'white', 1, 0, 35)">+</button>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="white" data-delta="1" data-min="0" data-max="35">+</button>
               </div>
 
               <div class="stepper">
-                <button type="button" class="step-btn" style="width:36px;" onclick="stepUmaField('${safeId}', 'green', -1, 0, 15)">−</button>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="green" data-delta="-1" data-min="0" data-max="15">−</button>
                 <div class="step-val">
-                  <span class="step-val-title" style="color:#6ee7b7;">Green</span>
-                  <span class="step-val-num mono">${safeNum(uma.green, 0)}</span>
+                  <span class="step-val-title">Green</span>
+                  <span class="step-val-num mono" style="color:#6ee7b7;">${safeNum(uma.green, 0)}</span>
                 </div>
-                <button type="button" class="step-btn" style="width:36px;" onclick="stepUmaField('${safeId}', 'green', 1, 0, 15)">+</button>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="green" data-delta="1" data-min="0" data-max="15">+</button>
               </div>
             </div>
 
+            <!-- Finish Place & Target Time Bonus -->
             <div class="grid-2 field-group">
-              <div>
-                <div class="field-label"><span>Finish Place (1st–12th)</span></div>
-                <select class="select-input" onchange="const v=Number(this.value); const u=umaById.get('${safeId}'); if(u){u.finish=v; if(v===1 && !u.winMargin){u.winMargin=1400;} commitState({fullRender:true,immediate:true});}">
-                  ${Array.from({ length: 12 }, (_, idx) => idx + 1).map(pos => `
-                    <option value="${pos}" ${clamp(Math.round(safeNum(uma.finish, 1)), 1, 12) === pos ? 'selected' : ''}>
-                      ${pos}${pos === 1 ? 'st' : pos === 2 ? 'nd' : pos === 3 ? 'rd' : 'th'} (+${getFinishPoints(pos).toLocaleString()})
-                    </option>
-                  `).join('')}
-                </select>
+              <div class="stepper">
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="finish" data-delta="-1" data-min="1" data-max="12">−</button>
+                <div class="step-val">
+                  <span class="step-val-title">Finish Place</span>
+                  <span class="step-val-num mono">#${clamp(Math.round(safeNum(uma.finish, 1)), 1, 12)} (${ev.finishPts.toLocaleString()})</span>
+                </div>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="finish" data-delta="1" data-min="1" data-max="12">+</button>
               </div>
-              <div>
-                <div class="field-label"><span>Target Time Bonus</span></div>
-                <input type="number" min="0" max="2000" step="100" class="text-input mono"
-                  value="${safeNum(uma.timeBonus, 0)}"
-                  onchange="updateUmaField('${safeId}', 'timeBonus', this.value, true)" />
+
+              <div class="stepper">
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="timeBonus" data-delta="-100" data-min="0" data-max="2000">−</button>
+                <div class="step-val">
+                  <span class="step-val-title">Time Bonus</span>
+                  <span class="step-val-num mono">+${safeNum(uma.timeBonus, 0).toLocaleString()}</span>
+                </div>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="timeBonus" data-delta="100" data-min="0" data-max="2000">+</button>
               </div>
             </div>
 
-            ${isFirst ? `
-              <div class="field-group">
-                <div class="field-label"><span>1st–2nd Place Win Margin Bonus</span></div>
-                <select class="select-input" onchange="updateUmaField('${safeId}', 'winMargin', Number(this.value), true)">
-                  <option value="0" ${currentMargin === 0 ? 'selected' : ''}>None / Standard (+0)</option>
-                  <option value="1000" ${currentMargin === 1000 ? 'selected' : ''}>1/2 Length (+1,000)</option>
-                  <option value="1200" ${currentMargin === 1200 ? 'selected' : ''}>1 Length (+1,200)</option>
-                  <option value="1400" ${currentMargin === 1400 ? 'selected' : ''}>1.5 Lengths (+1,400)</option>
-                  <option value="1600" ${currentMargin === 1600 ? 'selected' : ''}>2 Lengths (+1,600)</option>
-                  <option value="1800" ${currentMargin === 1800 ? 'selected' : ''}>3 Lengths (+1,800)</option>
-                  <option value="2000" ${currentMargin === 2000 ? 'selected' : ''}>Neck / 4 Lengths (+2,000)</option>
-                  <option value="2100" ${currentMargin === 2100 ? 'selected' : ''}>5 Lengths (+2,100)</option>
-                  <option value="2600" ${currentMargin === 2600 ? 'selected' : ''}>10 Lengths (+2,600)</option>
-                  <option value="3000" ${currentMargin === 3000 ? 'selected' : ''}>Head / Distance (+3,000)</option>
-                  <option value="5000" ${currentMargin === 5000 ? 'selected' : ''}>Nose Photo-Finish (+5,000)</option>
-                </select>
+            <!-- 1st-2nd Win Margin Bonus (Active only when Finish === 1st) -->
+            <div class="field-group">
+              <div class="field-label">
+                <span>1st–2nd Win Margin Bonus</span>
+                <span style="color:${clamp(Math.round(safeNum(uma.finish, 1)), 1, 12) === 1 ? '#6ee7b7' : 'var(--text-dim)'};">
+                  ${clamp(Math.round(safeNum(uma.finish, 1)), 1, 12) === 1 ? `+${ev.winMarginPts.toLocaleString()} base pts` : 'Requires 1st Place'}
+                </span>
+              </div>
+              <select class="select-input"
+                ${clamp(Math.round(safeNum(uma.finish, 1)), 1, 12) !== 1 ? 'disabled' : ''}
+                data-action="update-uma-num" data-uma-id="${safeId}" data-field="winMargin">
+                <option value="0" ${safeNum(uma.winMargin, 0) === 0 ? 'selected' : ''}>None (+0)</option>
+                <option value="1000" ${safeNum(uma.winMargin, 0) === 1000 ? 'selected' : ''}>1/2 Length (+1,000)</option>
+                <option value="1200" ${safeNum(uma.winMargin, 0) === 1200 ? 'selected' : ''}>1 Length (+1,200)</option>
+                <option value="1400" ${safeNum(uma.winMargin, 0) === 1400 ? 'selected' : ''}>1.5 Lengths (+1,400)</option>
+                <option value="1600" ${safeNum(uma.winMargin, 0) === 1600 ? 'selected' : ''}>2 Lengths (+1,600)</option>
+                <option value="1800" ${safeNum(uma.winMargin, 0) === 1800 ? 'selected' : ''}>3 Lengths (+1,800)</option>
+                <option value="2000" ${safeNum(uma.winMargin, 0) === 2000 ? 'selected' : ''}>Neck / 4 Lengths (+2,000)</option>
+                <option value="2100" ${safeNum(uma.winMargin, 0) === 2100 ? 'selected' : ''}>5 Lengths (+2,100)</option>
+                <option value="2600" ${safeNum(uma.winMargin, 0) === 2600 ? 'selected' : ''}>10 Lengths (+2,600)</option>
+                <option value="3000" ${safeNum(uma.winMargin, 0) === 3000 ? 'selected' : ''}>Head / Distance (+3,000)</option>
+                <option value="5000" ${safeNum(uma.winMargin, 0) === 5000 ? 'selected' : ''}>Nose Photo Finish (+5,000)</option>
+              </select>
+            </div>
+
+            <!-- Start Skill & Rushed Penalty -->
+            <div class="grid-2">
+              <select class="select-input" style="min-height:46px;font-size:12px;"
+                aria-label="Start Skill"
+                data-action="update-uma-str" data-uma-id="${safeId}" data-field="startSkill">
+                <option value="conc" ${normalizeStartSkill(uma) === 'conc' ? 'selected' : ''}>Concentration (95%)</option>
+                <option value="focus" ${normalizeStartSkill(uma) === 'focus' ? 'selected' : ''}>Focus (75%)</option>
+                <option value="none" ${normalizeStartSkill(uma) === 'none' ? 'selected' : ''}>No Start Skill (35%)</option>
+              </select>
+
+              <button type="button" class="toggle-btn ${uma.rushed ? 'warn-on' : ''}"
+                data-action="toggle-uma-bool" data-uma-id="${safeId}" data-field="rushed">
+                <span>Rushed</span>
+                <span>${uma.rushed ? `-${ev.rushedPenalty}` : 'OFF'}</span>
+              </button>
+            </div>
+
+            ${uma.rushed ? `
+              <div class="stepper" style="margin-top:8px;">
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="rushedSec" data-delta="-1" data-min="1" data-max="30">−</button>
+                <div class="step-val">
+                  <span class="step-val-title">Rushed Duration (-500 - 100/s)</span>
+                  <span class="step-val-num mono" style="color:#fda4af;">${safeNum(uma.rushedSec, 3)}s (-${ev.rushedPenalty})</span>
+                </div>
+                <button type="button" class="step-btn" data-action="step-uma" data-uma-id="${safeId}" data-field="rushedSec" data-delta="1" data-min="1" data-max="30">+</button>
               </div>
             ` : ''}
 
-            <div class="grid-2">
-              <button type="button" class="toggle-btn ${uma.conc ? 'on' : ''}"
-                onclick="updateUmaField('${safeId}', 'conc', ${!uma.conc}, true)">
-                <span>Concentration</span>
-                <span>${uma.conc ? 'ON' : 'OFF'}</span>
-              </button>
-
-              <div style="display:flex;gap:4px;">
-                <button type="button" class="toggle-btn ${uma.rushed ? 'warn-on' : ''}" style="flex:1;"
-                  onclick="updateUmaField('${safeId}', 'rushed', ${!uma.rushed}, true)">
-                  <span>Rushed</span>
-                  <span>${uma.rushed ? '-' + ev.rushedPenalty : 'OFF'}</span>
-                </button>
-                ${uma.rushed ? `
-                  <input type="number" min="0" max="30" class="text-input mono" style="width:58px;text-align:center;"
-                    aria-label="Rushed Seconds" value="${safeNum(uma.rushedSec, 3)}"
-                    onchange="updateUmaField('${safeId}', 'rushedSec', this.value, true)" />
-                ` : ''}
-              </div>
-            </div>
-
+            <!-- Exact Formula Breakdown -->
             <div class="breakdown-box mono">
-              <div class="breakdown-line"><span>Base Score (${state.scoreMode === 'ceiling' ? 'Max' : 'EV'}):</span><strong>${Math.round(ev.baseScore).toLocaleString()}</strong></div>
-              <div class="breakdown-line"><span>Skills (Unique+G/W/Gr):</span><strong>+${Math.round(ev.uniquePts + ev.goldPts + ev.whitePts + ev.greenPts).toLocaleString()}</strong></div>
-              <div class="breakdown-line"><span>Finish + Win Margin:</span><strong>+${(ev.finishPts + ev.winMarginPts).toLocaleString()}</strong></div>
-              <div class="breakdown-line"><span>Positioning + Start:</span><strong>+${Math.round(ev.positioningPts + ev.strongStartPts).toLocaleString()}</strong></div>
+              <div class="breakdown-line"><span>Placement + Margin:</span><strong>${(ev.finishPts + ev.winMarginPts).toLocaleString()}</strong></div>
+              <div class="breakdown-line"><span>Skills (Uniq+G+W+Gr):</span><strong>${Math.round(ev.uniquePts + ev.goldPts + ev.whitePts + ev.greenPts).toLocaleString()}</strong></div>
+              <div class="breakdown-line"><span>Start + Pos + Time:</span><strong>${Math.round(ev.strongStartPts + ev.positioningPts + ev.timeBonusPts).toLocaleString()}</strong></div>
+              <div class="breakdown-line"><span>Mult (1 + Opp + Sup + Ace + Strk):</span><strong>×${multiplier.toFixed(3)}</strong></div>
             </div>
           </article>
         `;
@@ -5407,350 +5564,302 @@
       return `
         <section>
           ${globalLineupBarHtml}
-          <div class="track-pills" role="tablist">${pillsHtml}</div>
-          <div class="card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+          <div class="track-pills" role="tablist" aria-label="Race Tracks">${pillsHtml}</div>
+
+          <div class="card" style="padding:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
             <div>
-              <div style="font-size:17px;font-weight:900;">Race ${tr.trackIdx + 1}: ${sel}</div>
-              <div style="font-size:12px;color:var(--text-muted);">
-                Winstreak +${(tr.winstreakBonus * 100).toFixed(0)}% • Trio/Top-5 Bonus +${tr.sweepBonus.toLocaleString()}
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <h2 style="margin:0;font-size:18px;font-weight:900;">${sel} Track (Race ${tr.trackIdx + 1})</h2>
+                <span class="tag-global">Streak +${(tr.winstreakBonus * 100).toFixed(0)}%</span>
+                ${tr.sweepBonus > 0 ? `<span class="tag-valid ok">+${tr.sweepBonus.toLocaleString()} Sweep</span>` : ''}
+              </div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
+                Track Total: <strong class="mono" style="color:#34d399;font-size:14px;">${Math.round(tr.trackTotal).toLocaleString()} pts</strong>
               </div>
             </div>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="chip-btn" style="min-height:40px;padding:0 10px;" onclick="quickOrderTrackFinishes('${sel}', 'rotate')">↻ Rotate 1-2-3</button>
-              <button type="button" class="chip-btn" style="min-height:40px;padding:0 10px;" onclick="quickOrderTrackFinishes('${sel}', 'strength')">⚡ Rank 1-2-3 by Strength</button>
-              <div class="mono" style="text-align:right;margin-left:4px;">
-                <div style="font-size:10px;color:var(--text-muted);">TRACK TOTAL</div>
-                <div style="font-size:20px;font-weight:900;color:#34d399;">${Math.round(tr.trackTotal).toLocaleString()}</div>
-              </div>
+
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="chip-btn" style="min-height:40px;" title="Cycle 1st → 2nd → 3rd placements across active runners" onclick="quickOrderTrackFinishes('${sel}', 'rotate')">↻ Rotate 1-2-3</button>
+              <button type="button" class="chip-btn" style="min-height:40px;" title="Assign 1st, 2nd, 3rd by Rating &amp; Skill Strength" onclick="quickOrderTrackFinishes('${sel}', 'strength')">⚡ Rank 1-2-3 by Strength</button>
             </div>
           </div>
+
           ${overlapWarningHtml}
           ${duplicateFinishWarningHtml}
-          <div class="slots-grid">${slotsHtml}</div>
+          <div class="slots-grid">${cardsHtml}</div>
         </section>
       `;
     }
 
     // =========================================================================
-    // VIEW 2: ROSTER POOL (SORTING, TRACK FILTERS, PRUNE & BACKUP)
+    // VIEW 2: ROSTER POOL (BARRACKS)
     // =========================================================================
     function buildPoolGridHtml() {
-      const assigned = {};
+      const assignedMap = {};
       TRACKS.forEach(t => {
         (state.lineup[t] || []).forEach((id, i) => {
-          assigned[id] = `${t} #${i + 1}`;
+          assignedMap[id] = `${t} #${i + 1}${i === 0 ? ' (Ace)' : ''}`;
         });
       });
 
       const q = (state.searchQuery || '').trim().toLowerCase();
-      const trackFilter = state.poolFilterTrack || 'ALL';
+      const tFilter = state.poolFilterTrack || 'ALL';
       const sortBy = state.poolSortBy || 'score';
 
-      const filtered = state.umas.filter(u => {
-        const charaStr = u.charaBaseId ? `#${u.charaBaseId}` : '';
-        const matchesName = !q
-          || u.name.toLowerCase().includes(q)
-          || charaStr.includes(q)
-          || (u.eligible || []).some(d => d.toLowerCase().includes(q));
-        const matchesStyle = state.filterStyle === 'ALL' || u.style === state.filterStyle;
+      const enriched = state.umas
+        .filter(u => {
+          const matchQ = !q || u.name.toLowerCase().includes(q) || (Array.isArray(u.eligible) && u.eligible.some(d => d.toLowerCase().includes(q)));
+          const matchSt = state.filterStyle === 'ALL' || u.style === state.filterStyle;
+          let matchTrack = true;
+          if (tFilter === 'ACTIVE') matchTrack = Boolean(assignedMap[u.id]);
+          else if (tFilter === 'BENCH') matchTrack = !assignedMap[u.id];
+          else if (tFilter === 'EXCLUDED') matchTrack = Boolean(u.excludedFromSolver);
+          else if (tFilter !== 'ALL') matchTrack = Array.isArray(u.eligible) && u.eligible.includes(tFilter);
+          return matchQ && matchSt && matchTrack;
+        })
+        .map(u => {
+          const ev = evaluateSingleUma(u, false);
+          return {
+            uma: u,
+            netBase: Math.round(ev.baseScore - ev.rushedPenalty),
+            loc: assignedMap[u.id] || null
+          };
+        });
 
-        let matchesTrackOrStatus = true;
-        if (trackFilter === 'ACTIVE') {
-          matchesTrackOrStatus = Boolean(assigned[u.id]);
-        } else if (trackFilter === 'BENCHED') {
-          matchesTrackOrStatus = !assigned[u.id];
-        } else if (trackFilter === 'EXCLUDED') {
-          matchesTrackOrStatus = Boolean(u.excludedFromSolver);
-        } else if (trackFilter !== 'ALL') {
-          matchesTrackOrStatus = Array.isArray(u.eligible) && u.eligible.includes(trackFilter);
-        }
-
-        return matchesName && matchesStyle && matchesTrackOrStatus;
+      enriched.sort((a, b) => {
+        if (sortBy === 'rating') return safeNum(b.uma.rating, 0) - safeNum(a.uma.rating, 0);
+        if (sortBy === 'wit') return safeNum(b.uma.wit, 0) - safeNum(a.uma.wit, 0);
+        if (sortBy === 'gold') return safeNum(b.uma.gold, 0) - safeNum(a.uma.gold, 0);
+        if (sortBy === 'name') return a.uma.name.localeCompare(b.uma.name);
+        return b.netBase - a.netBase;
       });
 
-      if (filtered.length === 0) {
+      if (enriched.length === 0) {
         return `
-          <div class="empty-state" style="padding:24px;">
-            <div style="font-size:15px;font-weight:800;margin-bottom:4px;">No Matching Umas</div>
-            <div style="font-size:12px;color:var(--text-muted);">Try clearing your search filter, track chip, or style dropdown.</div>
+          <div class="empty-state">
+            <div style="font-size:28px;margin-bottom:8px;">🏇</div>
+            <h3 style="margin:0 0 6px;font-size:17px;font-weight:900;">${state.umas.length === 0 ? 'Your Roster Pool Is Empty' : 'No Matching Umas Found'}</h3>
+            <p style="margin:0 auto 16px;max-width:460px;font-size:13px;color:var(--text-muted);">
+              ${state.umas.length === 0
+                ? 'Import your game trained_chara_data.json file, add trained Umas manually, or load the Global Dec 2026 sample roster.'
+                : 'Try clearing your search filter or adding a new Uma.'}
+            </p>
+            <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="primary-btn" onclick="openUmaModal()">+ Add Trained Uma</button>
+              <button type="button" class="accent-btn" onclick="openJsonModal()">📥 Import Character JSON</button>
+              ${state.umas.length === 0 ? `<button type="button" class="secondary-btn" onclick="resetSampleRoster()">Load Sample Roster</button>` : ''}
+            </div>
           </div>
         `;
       }
 
-      const scoreCache = new Map();
-      const getNetBase = u => {
-        if (!scoreCache.has(u.id)) {
-          const ev = evaluateSingleUma(u, false);
-          scoreCache.set(u.id, ev.baseScore - ev.rushedPenalty);
-        }
-        return scoreCache.get(u.id);
-      };
-
-      const sorted = [...filtered].sort((a, b) => {
-        if (sortBy === 'rating') {
-          return safeNum(b.rating, 0) - safeNum(a.rating, 0);
-        }
-        if (sortBy === 'wit') {
-          return safeNum(b.wit, 0) - safeNum(a.wit, 0);
-        }
-        if (sortBy === 'gold') {
-          const gDiff = safeNum(b.gold, 0) - safeNum(a.gold, 0);
-          return gDiff !== 0 ? gDiff : (getNetBase(b) - getNetBase(a));
-        }
-        if (sortBy === 'name') {
-          return a.name.localeCompare(b.name);
-        }
-        return getNetBase(b) - getNetBase(a);
-      });
-
       const limit = state.poolVisibleLimit || 40;
-      const visible = sorted.slice(0, limit);
-      const remaining = sorted.length - visible.length;
+      const visibleItems = enriched.slice(0, limit);
+      const remaining = enriched.length - visibleItems.length;
 
-      const cardsHtml = visible.map(u => {
+      const cardsHtml = visibleItems.map(({ uma: u, netBase, loc }) => {
         const safeId = escapeHtml(u.id);
-        const netBase = Math.round(getNetBase(u));
-        const loc = assigned[u.id];
         const isExcl = Boolean(u.excludedFromSolver);
         return `
-          <article class="card" style="margin-bottom:0;${isExcl ? 'opacity:0.74;border-color:rgba(244,63,94,0.4);' : ''}">
+          <article class="card" style="margin-bottom:0;border-color:${isExcl ? 'rgba(244,63,94,0.45)' : (loc ? 'rgba(16,185,129,0.45)' : 'var(--border)')};${isExcl ? 'opacity:0.86;' : ''}">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
               <div>
-                <div style="font-size:15px;font-weight:900;">${escapeHtml(u.name)}</div>
-                <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
-                  ${escapeHtml(u.style)} • Rating <strong class="mono" style="color:#fff;">${safeNum(u.rating, 0).toLocaleString()}</strong>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong style="font-size:16px;">${escapeHtml(u.name)}</strong>
+                  <span class="tag-valid ${loc ? 'ok' : 'warn'}">${loc ? escapeHtml(loc) : 'Benched'}</span>
+                  ${isExcl ? `<span class="tag-valid" style="background:var(--rose-bg);color:#fda4af;border:1px solid rgba(244,63,94,0.4);">🚫 Excluded</span>` : ''}
+                </div>
+                <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">
+                  ${escapeHtml(u.style)} • Eligible: <strong style="color:#fff;">${escapeHtml((u.eligible || []).join(', '))}</strong>
                 </div>
               </div>
-              <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex-shrink:0;">
-                <span class="tag-valid ${loc ? 'ok' : 'warn'}">${loc ? escapeHtml(loc) : 'Benched'}</span>
-                ${isExcl ? `<span class="tag-valid" style="background:var(--rose-bg);color:#fda4af;border:1px solid rgba(244,63,94,0.4);">Solver Excluded</span>` : ''}
+              <div class="mono" style="text-align:right;">
+                <div style="font-size:16px;font-weight:900;color:#34d399;">${netBase.toLocaleString()}</div>
+                <div style="font-size:10px;color:var(--text-muted);">Net Base</div>
               </div>
             </div>
 
-            <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;">
-              ${(u.eligible || []).map(d => `<span class="chip-btn" style="min-height:26px;padding:0 7px;font-size:10px;cursor:default;">${escapeHtml(d)}</span>`).join('')}
-              <span class="chip-btn mono" style="min-height:26px;padding:0 7px;font-size:10px;cursor:default;">Wit ${safeNum(u.wit, 0)}</span>
-              <span class="chip-btn mono" style="min-height:26px;padding:0 7px;font-size:10px;cursor:default;">G:${safeNum(u.gold, 0)} W:${safeNum(u.white, 0)} Gr:${safeNum(u.green, 0)}</span>
-              <span class="chip-btn mono" style="min-height:26px;padding:0 7px;font-size:10px;cursor:default;color:#6ee7b7;">Net Base ${netBase.toLocaleString()}</span>
-            </div>
-
-            ${renderUmaAptitudesAndStatsHtml(u)}
+            ${renderUmaAptitudesAndStatsHtml(u, null)}
             ${renderDecodedSkillsDrawerHtml(u)}
 
-            <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap;">
-              <button type="button" class="secondary-btn" style="flex:1;min-width:74px;" onclick="openUmaModal('${safeId}')">Edit</button>
-              <button type="button" class="exclude-btn ${isExcl ? 'excluded' : ''}"
-                title="${isExcl ? 'Excluded from Auto-Optimizer (Click to include)' : 'Exclude from Auto-Optimizer solver'}"
-                onclick="toggleExcludeUma('${safeId}')">
-                ${isExcl ? '🚫 Excluded' : '✓ Solver'}
+            <div class="grid-3 mono" style="margin-top:8px;font-size:11px;color:var(--text-muted);background:var(--bg-input);padding:8px;border-radius:10px;">
+              <div>Rating: <strong style="color:#fff;">${safeNum(u.rating, 0).toLocaleString()}</strong></div>
+              <div>Unique: <strong style="color:#fff;">Lv.${clamp(Math.round(safeNum(u.uniqueLvl, 1)), 1, 6)}</strong></div>
+              <div>Skills: <strong style="color:var(--gold-light);">${safeNum(u.gold, 0)}G</strong> / <strong>${safeNum(u.white, 0)}W</strong> / <strong style="color:#6ee7b7;">${safeNum(u.green, 0)}Gr</strong></div>
+            </div>
+
+            <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
+              <button type="button" class="secondary-btn" style="flex:1;" data-action="edit-uma" data-uma-id="${safeId}">Edit</button>
+              <button type="button" class="secondary-btn" data-action="dup-uma" data-uma-id="${safeId}">Duplicate</button>
+              <button type="button" class="exclude-btn ${isExcl ? 'excluded' : ''}" data-action="toggle-exclude-uma" data-uma-id="${safeId}" title="${isExcl ? 'Include in Auto-Optimizer' : 'Exclude from Auto-Optimizer'}">
+                ${isExcl ? '✓ Include' : '🚫 Exclude'}
               </button>
-              <button type="button" class="secondary-btn" style="flex:1;min-width:74px;" onclick="duplicateUma('${safeId}')">Copy</button>
-              <button type="button" class="danger-btn" onclick="deleteUma('${safeId}')">Del</button>
+              <button type="button" class="danger-btn" data-action="delete-uma" data-uma-id="${safeId}">Delete</button>
             </div>
           </article>
         `;
       }).join('');
 
       const loadMoreHtml = remaining > 0 ? `
-        <div style="margin-top:12px;text-align:center;">
-          <button type="button" class="secondary-btn" style="width:100%;max-width:360px;" onclick="showMorePoolUmas()">
-            Show More (${remaining} remaining of ${sorted.length})
+        <div style="grid-column: 1 / -1; text-align:center; padding-top:8px;">
+          <button type="button" class="secondary-btn" style="min-width:220px;" onclick="showMorePoolUmas()">
+            Show More (${remaining} remaining of ${enriched.length})
           </button>
         </div>
       ` : '';
 
-      return `
-        <div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;">
-          Showing <strong>${visible.length}</strong> of <strong>${sorted.length}</strong> matching Umas
-        </div>
-        <div class="pool-grid">${cardsHtml}</div>
-        ${loadMoreHtml}
-      `;
+      return `<div class="pool-grid">${cardsHtml}${loadMoreHtml}</div>`;
     }
 
     function renderPoolTab() {
-      const trackChips = [
-        { id: 'ALL', label: 'All' },
-        { id: 'Sprint', label: 'Sprint' },
-        { id: 'Mile', label: 'Mile' },
-        { id: 'Medium', label: 'Medium' },
-        { id: 'Long', label: 'Long' },
-        { id: 'Dirt', label: 'Dirt' },
-        { id: 'ACTIVE', label: 'Active (15)' },
-        { id: 'BENCHED', label: 'Benched' },
-        { id: 'EXCLUDED', label: 'Excluded' }
-      ];
+      const activeCount = TRACKS.reduce((acc, t) => acc + (state.lineup[t] || []).length, 0);
+      const excludedCount = state.umas.filter(u => u.excludedFromSolver).length;
+      const tFilter = state.poolFilterTrack || 'ALL';
+      const sortBy = state.poolSortBy || 'score';
 
-      const headerBar = `
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-            <div>
-              <div style="font-size:17px;font-weight:900;">Trained Uma Pool (${state.umas.length})</div>
-              <div style="font-size:12px;color:var(--text-muted);">Manage your barracks, import <span class="mono">trained_chara_data.json</span>, or export backups</div>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="primary-btn" onclick="openUmaModal()">+ Add Uma</button>
-              <button type="button" class="accent-btn" onclick="openJsonModal()">📥 Import / Sync JSON</button>
-              <button type="button" class="secondary-btn" onclick="downloadJsonBackup()">⬇ Backup .json</button>
-              <button type="button" class="secondary-btn" title="Keep top 2 runs per Character + Style plus active runners" onclick="pruneRedundantRuns()">🧹 Prune Duplicates</button>
-              <button type="button" class="danger-btn ${clearRosterArmed ? 'armed' : ''}" onclick="handleClearRosterClick()">
-                ${clearRosterArmed ? 'Tap Again to Clear All' : 'Clear Roster'}
-              </button>
-            </div>
-          </div>
-
-          ${state.umas.length > 0 ? `
-            <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px;">
-              <div class="filter-chips">
-                ${trackChips.map(ch => `
-                  <button type="button" class="chip-btn ${(state.poolFilterTrack || 'ALL') === ch.id ? 'active' : ''}"
-                    onclick="handlePoolTrackFilter('${ch.id}')">
-                    ${ch.label}
-                  </button>
-                `).join('')}
-              </div>
-
-              <div class="grid-3">
-                <input type="text" class="text-input" placeholder="Search name, #ID, or distance..."
-                  value="${escapeHtml(state.searchQuery)}"
-                  oninput="handlePoolSearchInput(this.value)" />
-                <select class="select-input" onchange="handlePoolStyleFilter(this.value)">
-                  <option value="ALL" ${state.filterStyle === 'ALL' ? 'selected' : ''}>All Running Styles</option>
-                  ${STYLES.map(s => `<option value="${s}" ${state.filterStyle === s ? 'selected' : ''}>${s}</option>`).join('')}
-                </select>
-                <select class="select-input" onchange="handlePoolSortChange(this.value)">
-                  <option value="score" ${(state.poolSortBy || 'score') === 'score' ? 'selected' : ''}>Sort: Net Base Score</option>
-                  <option value="rating" ${state.poolSortBy === 'rating' ? 'selected' : ''}>Sort: Evaluation Rating</option>
-                  <option value="wit" ${state.poolSortBy === 'wit' ? 'selected' : ''}>Sort: Wit Stat</option>
-                  <option value="gold" ${state.poolSortBy === 'gold' ? 'selected' : ''}>Sort: Gold Skills</option>
-                  <option value="name" ${state.poolSortBy === 'name' ? 'selected' : ''}>Sort: Name (A–Z)</option>
-                </select>
-              </div>
-            </div>
-          ` : ''}
-        </div>
-      `;
-
-      if (state.umas.length === 0) {
-        return `
-          <section>
-            ${headerBar}
-            <div class="empty-state">
-              <div style="font-size:28px;margin-bottom:8px;">🏇</div>
-              <div style="font-size:17px;font-weight:900;margin-bottom:6px;">Your Roster Pool is Empty</div>
-              <p style="max-width:460px;margin:0 auto 16px;font-size:13px;color:var(--text-muted);">
-                Add your trained Umas manually, upload your <span class="mono">trained_chara_data.json</span> file directly, or load the optional Global Dec 2026 sample team.
-              </p>
-              <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;">
-                <button type="button" class="primary-btn" onclick="openUmaModal()">+ Add Trained Uma</button>
-                <button type="button" class="accent-btn" onclick="openJsonModal()">📂 Upload / Paste JSON</button>
-                <button type="button" class="secondary-btn" onclick="resetSampleRoster()">Load Sample Roster</button>
-              </div>
-            </div>
-          </section>
-        `;
-      }
+      const trackFilterChips = [
+        { val: 'ALL', label: `All (${state.umas.length})` },
+        { val: 'Sprint', label: 'Sprint' },
+        { val: 'Mile', label: 'Mile' },
+        { val: 'Medium', label: 'Medium' },
+        { val: 'Long', label: 'Long' },
+        { val: 'Dirt', label: 'Dirt' },
+        { val: 'ACTIVE', label: `Active (${activeCount})` },
+        { val: 'BENCH', label: `Benched (${Math.max(0, state.umas.length - activeCount)})` },
+        ...(excludedCount > 0 ? [{ val: 'EXCLUDED', label: `Excluded (${excludedCount})` }] : [])
+      ].map(chip => `
+        <button type="button" class="chip-btn ${tFilter === chip.val ? 'active' : ''}"
+          style="min-height:38px;flex-shrink:0;"
+          data-pool-track="${chip.val}"
+          onclick="handlePoolTrackFilter('${chip.val}')">${chip.label}</button>
+      `).join('');
 
       return `
         <section>
-          ${headerBar}
-          <div id="pool-grid-container">
-            ${buildPoolGridHtml()}
+          <div class="card" style="padding:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+              <div>
+                <h2 style="margin:0;font-size:18px;font-weight:900;">Trained Uma Pool (${state.umas.length})</h2>
+                <div style="font-size:12px;color:var(--text-muted);">${activeCount}/15 assigned to active tracks</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="accent-btn" onclick="openJsonModal()">📥 Import Character JSON</button>
+                <button type="button" class="primary-btn" onclick="openUmaModal()">+ Add Uma</button>
+                <button type="button" class="secondary-btn" title="Keep top 2 strongest runs per Character + Running Style" onclick="pruneRedundantRuns()">✂️ Prune Duplicates</button>
+                <button type="button" class="danger-btn ${clearRosterArmed ? 'armed' : ''}" onclick="handleClearRosterClick()">
+                  ${clearRosterArmed ? 'Confirm Clear All?' : 'Clear Roster'}
+                </button>
+              </div>
+            </div>
+
+            <div class="filter-chips" id="pool-track-chips" style="margin-bottom:8px;">
+              ${trackFilterChips}
+            </div>
+
+            <div class="grid-3">
+              <input type="text" class="text-input" placeholder="Search Uma name or distance..."
+                value="${escapeHtml(state.searchQuery)}"
+                oninput="handlePoolSearchInput(this.value)" />
+              <select class="select-input" onchange="handlePoolStyleFilter(this.value)">
+                <option value="ALL" ${state.filterStyle === 'ALL' ? 'selected' : ''}>All Running Styles</option>
+                ${STYLES.map(st => `<option value="${st}" ${state.filterStyle === st ? 'selected' : ''}>${st}</option>`).join('')}
+              </select>
+              <select class="select-input" aria-label="Sort Roster By" onchange="handlePoolSortChange(this.value)">
+                <option value="score" ${sortBy === 'score' ? 'selected' : ''}>Sort: Net Base Score</option>
+                <option value="rating" ${sortBy === 'rating' ? 'selected' : ''}>Sort: Evaluation Rating</option>
+                <option value="wit" ${sortBy === 'wit' ? 'selected' : ''}>Sort: Wit Stat</option>
+                <option value="gold" ${sortBy === 'gold' ? 'selected' : ''}>Sort: Gold Skills</option>
+                <option value="name" ${sortBy === 'name' ? 'selected' : ''}>Sort: Name (A–Z)</option>
+              </select>
+            </div>
           </div>
+
+          <div id="pool-grid-container">${buildPoolGridHtml()}</div>
         </section>
       `;
     }
 
     // =========================================================================
-    // VIEW 3: AUTO-OPTIMIZER & BOTTLENECK / ROI ADVISOR
+    // VIEW 3: AUTO-OPTIMIZE 15-UMA LINEUP SOLVER & LINEUP DIAGNOSTICS
     // =========================================================================
-    function buildRosterBottleneckAdvisor(match, opt) {
-      const insights = [];
-      const activeEval = opt ? opt.after : match;
-      const retentionTarget = match.nums.retentionTarget;
+    function renderLineupDiagnosticsCard(match) {
+      const { nums, tracks, overlapCount } = match;
+      const items = [];
 
-      // 1. Track-by-Track Bottlenecks (Weakest Track, Style Overlaps, Off-Aptitudes)
-      const trackList = TRACKS.map(t => activeEval.tracks[t]).filter(Boolean);
-      const sortedByScore = [...trackList].sort((a, b) => a.trackTotal - b.trackTotal);
-      const weakest = sortedByScore[0];
-      const strongest = sortedByScore[sortedByScore.length - 1];
-
-      if (weakest && strongest && weakest.trackTotal > 0) {
-        const gap = Math.round(strongest.trackTotal - weakest.trackTotal);
-        if (gap >= 12000) {
-          insights.push({
-            tone: 'warn',
-            title: `Weakest Track Bottleneck: ${weakest.track} (${Math.round(weakest.trackTotal).toLocaleString()} pts)`,
-            body: `Trails your top track (${strongest.track}) by <strong>${gap.toLocaleString()} pts</strong>. Training an upgraded ${weakest.track} runner yields the highest immediate score lift.`
-          });
-        }
+      // 1. Style Overlap Check
+      if (overlapCount > 0) {
+        const dupTracks = TRACKS.filter(t => tracks[t].duplicateStyles.length > 0)
+          .map(t => `${t} (${tracks[t].duplicateStyles.join(', ')})`);
+        items.push({
+          cls: 'warn',
+          title: `⚠️ Running Style Overlap (${overlapCount} duplicate style${overlapCount > 1 ? 's' : ''})`,
+          body: `Tracks with duplicate styles: <strong>${escapeHtml(dupTracks.join(' • '))}</strong>. Each duplicate runner forfeits <strong>+2,000 base pts</strong> (×mult).`
+        });
       }
 
-      trackList.forEach(tr => {
-        if (tr.duplicateStyles.length > 0) {
-          insights.push({
-            tone: 'warn',
-            title: `Style Overlap Penalty on ${tr.track} (${escapeHtml(tr.duplicateStyles.join(', '))})`,
-            body: `Forfeits <strong>+2,000 base positioning pts</strong> (worth ~${Math.round(2000 * (1 + activeEval.nums.oppBonus + activeEval.nums.supportBonus + tr.winstreakBonus)).toLocaleString()} multiplied pts). Train or swap in a distinct style for ${tr.track}.`
-          });
-        }
-        tr.slots.forEach(sl => {
-          if (sl.uma) {
-            const offApt = getOffAptitudeWarning(sl.uma, tr.track);
-            if (offApt) {
-              insights.push({
-                tone: 'warn',
-                title: `Off-Aptitude Runner on ${tr.track}: ${escapeHtml(sl.uma.name)}`,
-                body: `${escapeHtml(offApt)}. Field a Rank A/S runner or inherit turf/distance sparks.`
-              });
-            }
-          }
+      // 2. Off-Aptitude Warning Check
+      const offAptList = [];
+      TRACKS.forEach(t => {
+        tracks[t].slots.forEach(s => {
+          if (!s.uma) return;
+          const warn = getOffAptitudeWarning(s.uma, t);
+          if (warn) offAptList.push(`${s.uma.name} on ${t}`);
         });
       });
+      if (offAptList.length > 0) {
+        items.push({
+          cls: 'warn',
+          title: `⚠️ Off-Aptitude Runners Assigned (${offAptList.length})`,
+          body: `Below Rank A on assigned track: <strong>${escapeHtml(offAptList.join(', '))}</strong>.`
+        });
+      }
 
-      // 2. Exact Marginal ROI Calculations for Current Team Multiplier
-      const avgMult = 1 + activeEval.nums.oppBonus + activeEval.nums.supportBonus + 0.033 + 0.028;
-      const goldRoi = Math.round(1200 * 0.925 * avgMult);
-      const whiteRoi = Math.round(500 * 0.925 * avgMult);
-      const greenRoi = Math.round(500 * 0.60 * avgMult);
-      const concRoi = Math.round(1000 * (0.95 * 0.925 + 0.35 * 0.075 - 0.35) * avgMult);
+      // 3. Lowest Scoring Track & Ace Check
+      const activeTracks = TRACKS.map(t => tracks[t]).filter(tr => tr.slots.some(s => s.uma));
+      if (activeTracks.length > 0) {
+        const weakest = [...activeTracks].sort((a, b) => a.trackTotal - b.trackTotal)[0];
+        const aceSlot = weakest.slots[0];
+        let aceHint = '';
+        if (aceSlot && aceSlot.uma) {
+          const bestOther = weakest.slots.slice(1).filter(s => s.uma)
+            .sort((a, b) => b.ev.baseScore - a.ev.baseScore)[0];
+          if (bestOther && bestOther.ev.baseScore > aceSlot.ev.baseScore + 250) {
+            aceHint = ` • Tip: Promote <strong>${escapeHtml(bestOther.uma.name)}</strong> to ${weakest.track} Ace (+10% on higher base).`;
+          }
+        }
+        items.push({
+          cls: 'ok',
+          title: `📊 Weakest Track Bottleneck: ${weakest.track} (${Math.round(weakest.trackTotal).toLocaleString()} pts)`,
+          body: `Focus upgrades or Ace placement on <strong>${weakest.track}</strong> first${aceHint}`
+        });
+      }
 
-      insights.push({
-        tone: 'roi',
-        title: `Live Upgrade ROI at Your ×${avgMult.toFixed(2)} Avg Team Multiplier (1200 Wit)`,
+      // 4. Marginal Skill Point (SP) ROI Advisor for current Support/Opponent Multiplier
+      const avgMult = 1 + nums.oppBonus + nums.supportBonus + 0.03;
+      const goldEvPts = Math.round(1200 * 0.92 * avgMult);
+      const whiteEvPts = Math.round(500 * 0.92 * avgMult);
+      const greenEvPts = Math.round(500 * 0.90 * avgMult);
+      const goldPer100Sp = Math.round((goldEvPts / 340) * 100);
+      const whitePer100Sp = Math.round((whiteEvPts / 150) * 100);
+
+      items.push({
+        cls: 'roi',
+        title: `💡 Marginal ROI Advisor (at current ${avgMult.toFixed(2)}x avg multiplier)`,
         body: `
-          • <strong>+1 Gold Skill:</strong> +${goldRoi.toLocaleString()} pts &nbsp;|&nbsp;
-          <strong>+1 White Skill:</strong> +${whiteRoi.toLocaleString()} pts<br/>
-          • <strong>+1 Green Passive:</strong> +${greenRoi.toLocaleString()} pts &nbsp;|&nbsp;
-          <strong>Concentration:</strong> +${concRoi.toLocaleString()} pts
+          1 Gold Skill ≈ <strong>+${goldEvPts.toLocaleString()} pts</strong> (~${goldPer100Sp.toLocaleString()} pts / 100 SP) •
+          1 White Skill ≈ <strong>+${whiteEvPts.toLocaleString()} pts</strong> (~${whitePer100Sp.toLocaleString()} pts / 100 SP) •
+          1 Green Passive ≈ <strong>+${greenEvPts.toLocaleString()} pts</strong> (90% course match) •
+          1st-Place Ace (+10%) ≈ <strong>+${Math.round(18000 * 0.10).toLocaleString()} pts</strong>.
         `
       });
 
-      // 3. Retention Cutoff Gap Action Plan
-      const deltaToTarget = activeEval.grandTotal - retentionTarget;
-      if (deltaToTarget < 0) {
-        const deficit = Math.abs(deltaToTarget);
-        const goldsNeeded = Math.ceil(deficit / Math.max(1, goldRoi));
-        insights.push({
-          tone: 'warn',
-          title: `EN Class 6 Cutoff Deficit: −${deficit.toLocaleString()} pts`,
-          body: `You need roughly <strong>${goldsNeeded} additional Gold skill activations</strong> (or ${Math.ceil(deficit / Math.max(1, whiteRoi))} White skills) across your 15 runners—or a higher Opponent Rating matchup—to clear ${retentionTarget.toLocaleString()}.`
-        });
-      } else {
-        insights.push({
-          tone: 'ok',
-          title: `Above EN Class 6 Target by +${deltaToTarget.toLocaleString()} pts`,
-          body: `Your projected score clears the ${retentionTarget.toLocaleString()} benchmark with a healthy safety buffer.`
-        });
-      }
-
       return `
         <div class="card">
-          <div style="font-size:15px;font-weight:900;margin-bottom:8px;">📊 Roster Bottleneck &amp; Marginal ROI Advisor</div>
-          ${insights.map(item => `
-            <div class="advisor-item ${item.tone}">
-              <div style="font-weight:800;margin-bottom:3px;color:${item.tone === 'warn' ? '#fde68a' : item.tone === 'roi' ? '#67e8f9' : '#6ee7b7'};">${item.title}</div>
-              <div style="color:var(--text-muted);line-height:1.45;">${item.body}</div>
+          <h3 style="margin:0 0 10px;font-size:16px;font-weight:900;">Lineup Bottleneck &amp; Marginal ROI Advisor</h3>
+          ${items.map(it => `
+            <div class="advisor-item ${it.cls}">
+              <div style="font-weight:800;margin-bottom:3px;color:#ffffff;">${it.title}</div>
+              <div style="color:var(--text-muted);line-height:1.45;">${it.body}</div>
             </div>
           `).join('')}
         </div>
@@ -5760,220 +5869,195 @@
     function renderOptimizeTab(match) {
       if (state.umas.length < 2) {
         return `
-          <section class="empty-state">
-            <div style="font-size:28px;margin-bottom:8px;">⚡</div>
-            <div style="font-size:17px;font-weight:900;margin-bottom:6px;">Need Trained Umas to Optimize</div>
-            <p style="max-width:440px;margin:0 auto 16px;font-size:13px;color:var(--text-muted);">
-              Add Umas to your Roster Pool (or upload your <span class="mono">trained_chara_data.json</span>) so the solver can assign 15 distinct Umas across Sprint, Mile, Medium, Long, and Dirt with zero Running Style overlaps.
-            </p>
-            <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;">
-              <button type="button" class="primary-btn" onclick="openUmaModal()">+ Add Trained Uma</button>
-              <button type="button" class="accent-btn" onclick="openJsonModal()">📂 Upload / Paste JSON</button>
-              <button type="button" class="secondary-btn" onclick="resetSampleRoster()">Load Sample Roster</button>
+          <section>
+            <div class="empty-state">
+              <div style="font-size:28px;margin-bottom:8px;">⚡</div>
+              <h3 style="margin:0 0 6px;font-size:17px;font-weight:900;">Not Enough Umas to Optimize</h3>
+              <p style="margin:0 auto 16px;max-width:460px;font-size:13px;color:var(--text-muted);">
+                Add at least 2 Umas (15 recommended for a full 5-track roster) in the Roster Pool or import your character JSON first.
+              </p>
+              <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="accent-btn" onclick="openJsonModal()">📥 Import Character JSON</button>
+                <button type="button" class="primary-btn" onclick="setTab('pool'); openUmaModal();">+ Add Trained Uma</button>
+                <button type="button" class="secondary-btn" onclick="resetSampleRoster()">Load Sample Roster</button>
+              </div>
             </div>
           </section>
         `;
       }
 
-      if (!state.lastOptResult) {
-        state.lastOptResult = solveOptimalLineup(state.scoreMode);
+      const res = state.lastOptResult || solveOptimalLineup(state.scoreMode);
+      state.lastOptResult = res;
+
+      if (!res) {
+        return `<div class="card">Unable to compute optimal lineup.</div>`;
       }
-      const opt = state.lastOptResult;
-      if (!opt) return '';
 
-      const diffSign = opt.delta >= 0 ? '+' : '';
-      const diffColor = opt.delta >= 0 ? '#34d399' : '#fda4af';
+      const { before, after, delta, proposedLineup, pinnedCount, hitNodeCap } = res;
+      const excludedCount = state.umas.filter(u => u.excludedFromSolver).length;
+      const deltaColor = delta > 0 ? '#34d399' : '#94a3b8';
 
-      const trackComparisonHtml = TRACKS.map(t => {
-        const afterTrack = opt.after.tracks[t];
-        const beforeTrack = opt.before.tracks[t];
-        const tDiff = Math.round(afterTrack.trackTotal - beforeTrack.trackTotal);
+      const tracksHtml = TRACKS.map(t => {
+        const tr = after.tracks[t];
+        const slotsDesc = tr.slots.map(s => {
+          if (!s.uma) return `<div style="color:var(--text-dim);font-size:12px;">Empty Slot</div>`;
+          const pinned = isSlotPinned(t, s.slotIdx);
+          return `
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);gap:8px;">
+              <div>
+                <span style="font-size:11px;font-weight:800;color:${s.isAce ? '#fbbf24' : 'var(--text-muted)'};">${s.isAce ? '👑 ACE' : '#' + (s.slotIdx + 1)}</span>
+                ${pinned ? `<span style="font-size:10px;font-weight:800;color:#67e8f9;margin-left:4px;">🔒 Locked</span>` : ''}
+                <strong style="font-size:13px;margin-left:4px;">${escapeHtml(s.uma.name)}</strong>
+                <span style="font-size:11px;color:var(--text-muted);"> (${STYLE_LABELS[s.uma.style] || escapeHtml(s.uma.style)})</span>
+              </div>
+              <span class="mono" style="font-size:13px;font-weight:800;">${Math.round(s.finalScore).toLocaleString()}</span>
+            </div>
+          `;
+        }).join('');
+
         return `
           <div class="card" style="margin-bottom:10px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-              <div>
-                <strong style="font-size:15px;">${t}</strong>
-                <span style="font-size:11px;color:var(--text-muted);margin-left:6px;">
-                  ${afterTrack.duplicateStyles.length === 0 ? '✓ 3 Distinct Styles' : '⚠️ Style Overlap'}
-                </span>
-              </div>
-              <div class="mono" style="text-align:right;">
-                <span style="font-weight:900;color:#fff;">${Math.round(afterTrack.trackTotal).toLocaleString()}</span>
-                <span style="font-size:11px;margin-left:6px;color:${tDiff >= 0 ? '#34d399' : '#fda4af'};">(${tDiff >= 0 ? '+' : ''}${tDiff.toLocaleString()})</span>
-              </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong>${t} <span style="font-size:11px;color:var(--text-muted);">(${tr.duplicateStyles.length === 0 ? '✓ 3 Distinct Styles' : '⚠️ Style Overlap'})</span></strong>
+              <span class="mono" style="font-weight:900;color:#34d399;">${Math.round(tr.trackTotal).toLocaleString()}</span>
             </div>
-            <div class="grid-3">
-              ${afterTrack.slots.map(sl => {
-                if (!sl.uma) return `<div style="padding:8px;border-radius:8px;background:var(--bg-input);font-size:11px;color:var(--text-dim);">Empty</div>`;
-                const slotPinned = isSlotPinned(t, sl.slotIdx);
-                return `
-                  <div style="padding:8px;border-radius:10px;background:var(--bg-input);border:1px solid ${slotPinned ? 'rgba(6,182,212,0.6)' : (sl.isAce ? 'rgba(245,158,11,0.5)' : 'var(--border)')};">
-                    <div style="font-size:10px;font-weight:800;color:${slotPinned ? '#67e8f9' : (sl.isAce ? '#fbbf24' : 'var(--text-muted)')};">
-                      ${slotPinned ? '🔒 PINNED ' : ''}${sl.isAce ? '👑 ACE' : 'SLOT ' + (sl.slotIdx + 1)}
-                    </div>
-                    <div style="font-size:13px;font-weight:800;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(sl.uma.name)}</div>
-                    <div style="font-size:11px;color:var(--text-muted);">${STYLE_LABELS[sl.uma.style]} • ${Math.round(sl.finalScore).toLocaleString()}</div>
-                  </div>
-                `;
-              }).join('')}
-            </div>
+            ${slotsDesc}
           </div>
         `;
       }).join('');
 
-      const pinnedCount = opt.pinnedCount || 0;
-      const excludedCount = state.umas.filter(u => u.excludedFromSolver).length;
-
       return `
         <section>
           <div class="card">
-            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
               <div>
-                <div style="font-size:18px;font-weight:900;">15-Uma Combinatorial Lineup Solver</div>
-                <div style="font-size:12px;color:var(--text-muted);">
-                  Eliminates Running Style overlaps (+2,000 base/runner) &amp; crowns optimal Ace (+10%) per distance
-                </div>
-                ${(pinnedCount > 0 || excludedCount > 0) ? `
+                <h2 style="margin:0;font-size:18px;font-weight:900;">15-Uma Combinatorial Lineup Solver</h2>
+                <p style="margin:4px 0 0;font-size:12px;color:var(--text-muted);">
+                  Searches distinct characters across all 5 tracks, prevents Running Style overlap, crowns optimal Aces, and balances Team Rating vs. Opponent Bonus.
+                </p>
+                ${(pinnedCount > 0 || excludedCount > 0 || hitNodeCap) ? `
                   <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
-                    ${pinnedCount > 0 ? `<span class="tag-valid ok">🔒 Respecting ${pinnedCount} Pinned Slot(s)</span>` : ''}
-                    ${excludedCount > 0 ? `<span class="tag-valid warn">🚫 ${excludedCount} Uma(s) Excluded</span>` : ''}
+                    ${pinnedCount > 0 ? `<span class="tag-valid ok">🔒 Honoring ${pinnedCount} Locked Slot${pinnedCount > 1 ? 's' : ''}</span>` : ''}
+                    ${excludedCount > 0 ? `<span class="tag-valid warn">🚫 Excluding ${excludedCount} Benched Uma${excludedCount > 1 ? 's' : ''}</span>` : ''}
+                    ${hitNodeCap ? `<span class="tag-valid warn" title="Branch-and-bound capped at 4,500 states for instant mobile speed">⚡ Heuristic cap reached — pin key Aces for exact search</span>` : ''}
                   </div>
                 ` : ''}
               </div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button type="button" class="secondary-btn" onclick="state.lastOptResult = solveOptimalLineup(state.scoreMode); renderHeaderAndView();">Re-Run</button>
-                <button type="button" class="primary-btn" onclick="applyOptimalLineup()">Apply Optimal Lineup</button>
-              </div>
+              <button type="button" class="primary-btn" onclick="applyOptimalLineup()">Apply Optimal Lineup</button>
             </div>
 
-            <div class="grid-3" style="margin-top:14px;">
-              <div class="breakdown-box" style="margin-top:0;">
-                <div class="tele-label">Current Lineup</div>
-                <div class="mono" style="font-size:18px;font-weight:900;margin-top:3px;">${opt.before.grandTotal.toLocaleString()}</div>
-                <div style="font-size:11px;color:var(--text-muted);">Rating ${opt.before.nums.ownRating.toLocaleString()}</div>
+            <div class="grid-3 mono" style="background:var(--bg-input);padding:10px;border-radius:12px;text-align:center;">
+              <div>
+                <div style="font-size:10px;color:var(--text-muted);">CURRENT SCORE</div>
+                <div style="font-size:16px;font-weight:900;">${before.grandTotal.toLocaleString()}</div>
               </div>
-              <div class="breakdown-box" style="margin-top:0;border-color:rgba(16,185,129,0.45);">
-                <div class="tele-label" style="color:#6ee7b7;">Optimized Lineup</div>
-                <div class="mono" style="font-size:18px;font-weight:900;color:#34d399;margin-top:3px;">${opt.after.grandTotal.toLocaleString()}</div>
-                <div style="font-size:11px;color:var(--text-muted);">Rating ${opt.after.nums.ownRating.toLocaleString()} (Opp +${(opt.after.nums.oppBonus * 100).toFixed(1)}%)</div>
+              <div>
+                <div style="font-size:10px;color:var(--text-muted);">OPTIMIZED SCORE</div>
+                <div style="font-size:16px;font-weight:900;color:#34d399;">${after.grandTotal.toLocaleString()}</div>
               </div>
-              <div class="breakdown-box" style="margin-top:0;">
-                <div class="tele-label">Net Score Gain</div>
-                <div class="mono" style="font-size:18px;font-weight:900;color:${diffColor};margin-top:3px;">${diffSign}${opt.delta.toLocaleString()}</div>
-                <div style="font-size:11px;color:var(--text-muted);">${opt.after.overlapCount} Overlaps Remaining</div>
+              <div>
+                <div style="font-size:10px;color:var(--text-muted);">NET GAIN</div>
+                <div style="font-size:16px;font-weight:900;color:${deltaColor};">${delta >= 0 ? '+' : ''}${delta.toLocaleString()}</div>
               </div>
             </div>
           </div>
 
-          ${buildRosterBottleneckAdvisor(match, opt)}
+          ${renderLineupDiagnosticsCard(match)}
 
-          ${trackComparisonHtml}
+          ${tracksHtml}
         </section>
       `;
     }
 
     // =========================================================================
-    // VIEW 4: GLOBAL DEC 2026 & SP EFFICIENCY TOOLS
+    // VIEW 4: GLOBAL DEC 2026 TOOLS (SP CALCULATOR & OPPONENT BONUS VERIFIER)
     // =========================================================================
-    function updateSpTool(field, val) {
-      state.spTool[field] = val;
+    function updateSpTool(key, val) {
+      state.spTool[key] = val;
       schedulePersist(false);
-      scheduleRender(false);
+      const out = document.getElementById('sp-calc-output');
+      if (out) {
+        out.innerHTML = buildSpCalculatorOutputHtml(evaluateFullMatch());
+      } else {
+        scheduleRender(false);
+      }
+    }
+
+    function buildSpCalculatorOutputHtml(match) {
+      const goldCost = Math.max(1, safeNum(state.spTool.goldCostRaw, 340));
+      const w1Cost = Math.max(1, safeNum(state.spTool.white1CostRaw, 140));
+      const w2Cost = Math.max(1, safeNum(state.spTool.white2CostRaw, 160));
+      const twoWhiteCost = w1Cost + w2Cost;
+
+      const avgMult = 1 + match.nums.oppBonus + match.nums.supportBonus + 0.03;
+      const witProb = 0.925;
+      const goldPts = Math.round(1200 * witProb * avgMult);
+      const twoWhitePts = Math.round(1000 * witProb * avgMult);
+
+      const goldEff = (goldPts / goldCost).toFixed(1);
+      const whiteEff = (twoWhitePts / twoWhiteCost).toFixed(1);
+
+      return `
+        <div class="grid-2 mono" style="margin-top:10px;">
+          <div class="breakdown-box" style="margin-top:0;border-color:${Number(goldEff) >= Number(whiteEff) ? 'var(--emerald)' : 'var(--border)'};">
+            <div style="font-size:11px;color:var(--gold-light);font-weight:800;">1 GOLD SKILL (${goldCost} SP)</div>
+            <div style="font-size:18px;font-weight:900;margin:4px 0;">+${goldPts.toLocaleString()} pts</div>
+            <div style="font-size:11px;color:var(--text-muted);">${goldEff} pts / SP</div>
+          </div>
+          <div class="breakdown-box" style="margin-top:0;border-color:${Number(whiteEff) > Number(goldEff) ? 'var(--emerald)' : 'var(--border)'};">
+            <div style="font-size:11px;color:#67e8f9;font-weight:800;">2 WHITE SKILLS (${twoWhiteCost} SP)</div>
+            <div style="font-size:18px;font-weight:900;margin:4px 0;">+${twoWhitePts.toLocaleString()} pts</div>
+            <div style="font-size:11px;color:var(--text-muted);">${whiteEff} pts / SP</div>
+          </div>
+        </div>
+      `;
     }
 
     function renderToolsTab(match) {
-      const goldSp = Math.max(1, safeNum(state.spTool.goldCostRaw, 340));
-      const w1Sp = Math.max(1, safeNum(state.spTool.white1CostRaw, 140));
-      const w2Sp = Math.max(1, safeNum(state.spTool.white2CostRaw, 160));
-
-      const goldRatio = 1200 / goldSp;
-      const whitesRatio = 1000 / (w1Sp + w2Sp);
-      const twoWhitesBetter = whitesRatio > goldRatio;
-
-      const { ownRating, oppRating, oppBonus } = match.nums;
-
       return `
         <section>
-          <!-- Skill Point Efficiency Calculator -->
+          <!-- Tool 1: Skill Point Activation Efficiency Calculator -->
           <div class="card">
-            <div style="font-size:17px;font-weight:900;margin-bottom:4px;">Skill Point (SP) Activation Efficiency</div>
-            <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">
-              Compare <strong>1 Gold Skill (+1,200 base)</strong> vs. <strong>2 White Skills (+500 base each = +1,000)</strong> at identical Wit activation rate.
-            </div>
-
-            <div class="grid-3 field-group">
+            <h2 style="margin:0 0 4px;font-size:17px;font-weight:900;">Skill Point (SP) Activation Efficiency</h2>
+            <p style="margin:0 0 12px;font-size:12px;color:var(--text-muted);">
+              Compare buying <strong>1 Gold Skill (1,200 base)</strong> vs. <strong>2 White Skills (2 × 500 = 1,000 base)</strong> at 1,200 Wit (92.5% proc) using your active match multiplier.
+            </p>
+            <div class="grid-3">
               <div>
-                <label class="field-label" for="sp-gold">1 Gold SP Cost</label>
-                <input id="sp-gold" type="number" min="1" max="2000" class="text-input mono"
-                  value="${escapeHtml(state.spTool.goldCostRaw)}"
+                <label class="field-label">Gold Skill SP</label>
+                <input type="number" class="text-input mono" value="${escapeHtml(state.spTool.goldCostRaw)}"
                   oninput="updateSpTool('goldCostRaw', this.value)" />
               </div>
               <div>
-                <label class="field-label" for="sp-w1">White #1 SP</label>
-                <input id="sp-w1" type="number" min="1" max="2000" class="text-input mono"
-                  value="${escapeHtml(state.spTool.white1CostRaw)}"
+                <label class="field-label">White #1 SP</label>
+                <input type="number" class="text-input mono" value="${escapeHtml(state.spTool.white1CostRaw)}"
                   oninput="updateSpTool('white1CostRaw', this.value)" />
               </div>
               <div>
-                <label class="field-label" for="sp-w2">White #2 SP</label>
-                <input id="sp-w2" type="number" min="1" max="2000" class="text-input mono"
-                  value="${escapeHtml(state.spTool.white2CostRaw)}"
+                <label class="field-label">White #2 SP</label>
+                <input type="number" class="text-input mono" value="${escapeHtml(state.spTool.white2CostRaw)}"
                   oninput="updateSpTool('white2CostRaw', this.value)" />
               </div>
             </div>
-
-            <div class="grid-2">
-              <div class="breakdown-box" style="margin-top:0;border-color:${!twoWhitesBetter ? 'rgba(16,185,129,0.5)' : 'var(--border)'};">
-                <div class="tele-label">1 Gold Skill (1,200 pts)</div>
-                <div class="mono" style="font-size:18px;font-weight:900;color:${!twoWhitesBetter ? '#34d399' : '#fff'};margin-top:4px;">
-                  ${goldRatio.toFixed(2)} pts / SP
-                </div>
-                <div style="font-size:11px;color:var(--text-muted);">Cost: ${goldSp} SP</div>
-              </div>
-
-              <div class="breakdown-box" style="margin-top:0;border-color:${twoWhitesBetter ? 'rgba(16,185,129,0.5)' : 'var(--border)'};">
-                <div class="tele-label">2 White Skills (1,000 pts)</div>
-                <div class="mono" style="font-size:18px;font-weight:900;color:${twoWhitesBetter ? '#34d399' : '#fff'};margin-top:4px;">
-                  ${whitesRatio.toFixed(2)} pts / SP
-                </div>
-                <div style="font-size:11px;color:var(--text-muted);">Combined Cost: ${w1Sp + w2Sp} SP</div>
-              </div>
-            </div>
-
-            <div class="breakdown-box" style="margin-top:10px;color:#e2e8f0;">
-              <strong>Verdict:</strong> ${twoWhitesBetter
-                ? `Buying the <strong>2 White Skills (${w1Sp + w2Sp} SP)</strong> yields higher base points per SP (${whitesRatio.toFixed(2)} vs ${goldRatio.toFixed(2)}).`
-                : `Buying the <strong>1 Gold Skill (${goldSp} SP)</strong> yields higher base points per SP (${goldRatio.toFixed(2)} vs ${whitesRatio.toFixed(2)}).`
-              }
-            </div>
+            <div id="sp-calc-output">${buildSpCalculatorOutputHtml(match)}</div>
           </div>
 
-          <!-- Global Dec 2026 Opponent Bonus Formula Reference -->
+          <!-- Tool 2: Opponent Bonus Formula & Global Meta Reference -->
           <div class="card">
-            <div style="font-size:17px;font-weight:900;margin-bottom:4px;">Global Server Opponent Bonus Formula</div>
-            <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
-              Exact PvP score multiplier applied to every Uma's base score + sweep bonus:
+            <h2 style="margin:0 0 6px;font-size:17px;font-weight:900;">Global Dec 2026 Formula &amp; Roster Backup</h2>
+            <div class="breakdown-box mono" style="margin-bottom:12px;">
+              <div class="breakdown-line"><span>Your Active Team Rating:</span><strong>${match.nums.ownRating.toLocaleString()}</strong></div>
+              <div class="breakdown-line"><span>Opponent Team Rating:</span><strong>${match.nums.oppRating.toLocaleString()}</strong></div>
+              <div class="breakdown-line"><span>Opponent Bonus Formula:</span><strong>Opp / max(10k, Own + 200k - Opp)</strong></div>
+              <div class="breakdown-line"><span>Active Opp Multiplier:</span><strong style="color:var(--gold-light);">+${(match.nums.oppBonus * 100).toFixed(2)}%</strong></div>
+              <div class="breakdown-line"><span>Match Victory (3+ Wins):</span><strong style="color:#34d399;">+${Math.round(match.matchVictoryBonus).toLocaleString()}</strong></div>
             </div>
-            <div class="breakdown-box mono" style="font-size:12px;line-height:1.6;">
-              <div>Opponent Bonus = OppRating / max(10,000, OwnRating + 200,000 − OppRating)</div>
-              <div style="margin-top:6px;color:#fbbf24;">
-                Your Live Values: ${oppRating.toLocaleString()} / max(10,000, ${ownRating.toLocaleString()} + 200,000 − ${oppRating.toLocaleString()}) = <strong>+${(oppBonus * 100).toFixed(2)}%</strong>
-              </div>
-            </div>
-          </div>
 
-          <!-- Roster Backup & Sample Loader -->
-          <div class="card">
-            <div style="font-size:17px;font-weight:900;margin-bottom:4px;">Roster Data &amp; Global Reference</div>
-            <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">
-              Export/import your roster JSON, upload raw <span class="mono">trained_chara_data.json</span> dumps, or load the optional Global Dec 2026 sample team.
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="accent-btn" onclick="openJsonModal()">📂 Upload / Paste JSON</button>
-              <button type="button" class="secondary-btn" onclick="downloadJsonBackup()">⬇ Download .json Backup</button>
-              <button type="button" class="secondary-btn" onclick="resetSampleRoster()">Load Sample Roster (18 Umas)</button>
+            <div class="grid-3">
+              <button type="button" class="accent-btn" onclick="openJsonModal()">📥 Import / Export JSON</button>
+              <button type="button" class="secondary-btn" onclick="resetSampleRoster()">Load Sample Roster</button>
               <button type="button" class="danger-btn ${clearRosterArmed ? 'armed' : ''}" onclick="handleClearRosterClick()">
-                ${clearRosterArmed ? 'Tap Again to Clear All' : 'Clear Roster'}
+                ${clearRosterArmed ? 'Confirm Clear All?' : 'Clear Roster'}
               </button>
             </div>
           </div>
@@ -5982,10 +6066,75 @@
     }
 
     // =========================================================================
-    // INITIALIZATION
+    // DELEGATED EVENT LISTENERS (NO INLINE JS STRING INTERPOLATION OF IDS)
     // =========================================================================
-    loadState();
-    render();
+    function handleDelegatedClick(e) {
+      const target = e.target.closest('[data-action]');
+      if (!target) return;
+      const action = target.dataset.action;
+      const umaId = target.dataset.umaId;
+      if (!action) return;
+
+      if (action === 'toggle-skill-drawer' && umaId) {
+        toggleSkillDrawer(umaId);
+      } else if (action === 'cycle-style-apt' && umaId) {
+        cycleUmaStyleAptitude(umaId);
+      } else if (action === 'set-uma-style' && umaId) {
+        updateUmaField(umaId, 'style', target.dataset.style, true);
+      } else if (action === 'step-uma' && umaId) {
+        stepUmaField(
+          umaId,
+          target.dataset.field,
+          safeNum(target.dataset.delta, 0),
+          safeNum(target.dataset.min, 0),
+          safeNum(target.dataset.max, 100)
+        );
+      } else if (action === 'toggle-uma-bool' && umaId) {
+        const uma = umaById.get(umaId);
+        if (uma) {
+          updateUmaField(umaId, target.dataset.field, !uma[target.dataset.field], true);
+        }
+      } else if (action === 'edit-uma' && umaId) {
+        openUmaModal(umaId);
+      } else if (action === 'dup-uma' && umaId) {
+        duplicateUma(umaId);
+      } else if (action === 'toggle-exclude-uma' && umaId) {
+        toggleExcludeUma(umaId);
+      } else if (action === 'delete-uma' && umaId) {
+        deleteUma(umaId);
+      } else if (action === 'confirm-swap' && umaId) {
+        confirmSwap(umaId);
+      }
+    }
+
+    function handleDelegatedChange(e) {
+      const target = e.target.closest('[data-action]');
+      if (!target) return;
+      const action = target.dataset.action;
+      const umaId = target.dataset.umaId;
+      if (!action || !umaId) return;
+
+      if (action === 'update-uma-num') {
+        updateUmaField(umaId, target.dataset.field, safeNum(target.value, 0), true);
+      } else if (action === 'update-uma-str') {
+        updateUmaField(umaId, target.dataset.field, target.value, true);
+      }
+    }
+
+    // Boot
+    document.addEventListener('DOMContentLoaded', () => {
+      const appView = document.getElementById('app-view');
+      const swapList = document.getElementById('swap-modal-list');
+      if (appView) {
+        appView.addEventListener('click', handleDelegatedClick);
+        appView.addEventListener('change', handleDelegatedChange);
+      }
+      if (swapList) {
+        swapList.addEventListener('click', handleDelegatedClick);
+      }
+      loadState();
+      render();
+    });
   </script>
 </body>
 </html>
