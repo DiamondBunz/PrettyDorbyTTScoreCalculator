@@ -9,8 +9,6 @@
  
  The idea and concept was solid enough for me to give it a foundation so here it is!
 
- https://diamondbunz.github.io/PrettyDorbyTTScoreCalculator/
-
 ### **WHAT IT CAN CURRENTLY DO**
 
  - Import character data from a .json or manually add an Uma.
